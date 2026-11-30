@@ -17,7 +17,7 @@ use rubato::{
 use symphonia::core::audio::{Audio, AudioBuffer};
 use tokio::sync::Notify;
 
-/// Song frames per resampled chunk: short, so little of a song's end is left behind.
+/// Audio frames per resampled chunk
 const CHUNK: usize = 512;
 
 /// Audio queued before playback starts, and again after an underrun.
@@ -133,35 +133,39 @@ impl Shared {
     /// Queues as many of `frames` as fit, and says how many.
     fn push(&self, frames: &[Frame]) -> usize {
         let mut queue = self.queue.lock().unwrap();
-        let n = (self.capacity - queue.frames.len()).min(frames.len());
-        queue.frames.extend(&frames[..n]);
+        let queued = (self.capacity - queue.frames.len()).min(frames.len());
+        queue.frames.extend(&frames[..queued]);
+        
         if queue.buffering && queue.frames.len() >= self.prebuffer {
             queue.buffering = false;
         }
-        n
+
+        queued
     }
 
     /// Fills `out` (interleaved, `channels` per frame) from the queue, with silence while
     /// buffering. Running dry starts buffering again, so playback resumes in one piece rather
     /// than packet by packet. Mono devices get the average of both channels; extra channels
     /// get silence.
-    fn pull<T: SizedSample + FromSample<f32>>(&self, out: &mut [T], channels: usize) {
+    fn pull<T: SizedSample + FromSample<f32>>(&self, out: &mut [T], device_channels: usize) {
         let mut ran_dry = false;
         {
             let mut queue = self.queue.lock().unwrap();
-            for frame in out.chunks_exact_mut(channels) {
-                let next = if queue.buffering {
-                    None
-                } else {
-                    queue.frames.pop_front()
-                };
+            for frame in out.chunks_exact_mut(device_channels) {
+                let next = (!queue.buffering)
+                    .then(|| queue.frames.pop_front())
+                    .flatten();
+
                 let [left, right] = next.unwrap_or_else(|| {
+                    // Queue empty or currently buffering up
                     if !queue.buffering {
                         queue.buffering = true;
                         ran_dry = true;
                     }
+
                     [0.0; 2]
                 });
+
                 match frame {
                     [mono] => *mono = T::from_sample((left + right) / 2.0),
                     [l, r, rest @ ..] => {
@@ -173,9 +177,11 @@ impl Shared {
                 }
             }
         }
+
         if ran_dry {
             self.underrun.store(true, Ordering::Relaxed);
         }
+
         self.space.notify_one();
     }
 }
@@ -218,10 +224,10 @@ impl CpalOut {
         });
 
         let stream = match default.sample_format() {
-            SampleFormat::F32 => build::<f32>(&device, config, &shared)?,
-            SampleFormat::I16 => build::<i16>(&device, config, &shared)?,
-            SampleFormat::I32 => build::<i32>(&device, config, &shared)?,
-            SampleFormat::U16 => build::<u16>(&device, config, &shared)?,
+            SampleFormat::F32 => build_stream::<f32>(&device, config, &shared)?,
+            SampleFormat::I16 => build_stream::<i16>(&device, config, &shared)?,
+            SampleFormat::I32 => build_stream::<i32>(&device, config, &shared)?,
+            SampleFormat::U16 => build_stream::<u16>(&device, config, &shared)?,
             format => return Err(eyre!("unsupported output sample format: {format}")),
         };
         stream.play()?;
@@ -241,14 +247,16 @@ impl CpalOut {
         let rate = audio.spec().rate();
         self.frames.clear();
         if rate == self.device_rate {
+            // No need to resample, just copy samples into self.frames
             let (left, right) = stereo(audio)?;
             self.frames
                 .extend(left.iter().zip(right).map(|(&l, &r)| [l, r]));
         } else {
+            // Need to resample into self.frames
             let resampler = match &mut self.resampler {
                 Some(resampler) if resampler.input_rate == rate => resampler,
                 slot => {
-                    tracing::info!(
+                    tracing::debug!(
                         "audio: {rate} Hz resampled to the device's {} Hz",
                         self.device_rate
                     );
@@ -264,6 +272,9 @@ impl CpalOut {
             if done == self.frames.len() {
                 return Ok(());
             }
+
+            // Need to wait for queue to be empty enough so we're not
+            // just queueing tons of deocded audio
             self.shared.space.notified().await;
         }
     }
@@ -274,7 +285,7 @@ impl CpalOut {
     }
 }
 
-fn build<T: SizedSample + FromSample<f32>>(
+fn build_stream<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: StreamConfig,
     shared: &Arc<Shared>,
@@ -284,7 +295,7 @@ fn build<T: SizedSample + FromSample<f32>>(
     let stream = device.build_output_stream::<T, _, _>(
         config,
         move |out: &mut [T], _| shared.pull(out, channels),
-        |err| tracing::error!("audio output: {err}"),
+        |err| tracing::error!("output stream error: {err}"),
         None,
     )?;
     Ok(stream)
