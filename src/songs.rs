@@ -1,11 +1,9 @@
 use std::{
-    collections::VecDeque,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Instant,
+    collections::VecDeque, num::NonZeroUsize, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Instant,
 };
 
 use async_trait::async_trait;
+use lru::LruCache;
 use symphonia::core::io::{FromTokio, MediaSource};
 use tokio::{sync::Semaphore, task::JoinSet};
 
@@ -21,12 +19,15 @@ pub trait Song {
 }
 
 #[async_trait]
-pub trait SongProvider {
+pub trait SongProvider: Send {
     async fn next(&self) -> Option<Arc<dyn Song>>;
 }
 
 pub struct DirSongProvider {
     songs: Vec<DirSong>,
+    /// Tracks last `len(songs) / 2` songs so that we never return the same songs
+    /// too often.
+    recent_songs: Mutex<LruCache<PathBuf, ()>>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,13 +114,17 @@ impl DirSongProvider {
 
         walk_res??;
         let songs = meta_res??;
+        let recent_songs = Mutex::new(LruCache::new(NonZeroUsize::new((songs.len() / 2).max(1)).unwrap()));
 
         tracing::debug!(
             "Took {}ms to read {} songs",
             (Instant::now() - start).as_millis(),
             songs.len()
         );
-        Ok(Self { songs })
+        Ok(Self {
+            songs,
+            recent_songs,
+        })
     }
 
     async fn demux_file(file: tokio::fs::File) -> eyre::Result<Metadata> {
@@ -151,10 +156,19 @@ impl Song for DirSong {
 #[async_trait]
 impl SongProvider for DirSongProvider {
     async fn next(&self) -> Option<Arc<dyn Song>> {
-        let i = getrandom::u32().unwrap() as usize % self.songs.len();
-        let song = &self.songs[i];
-        tracing::debug!("[DirSongProvider] returning {}", song.path.display());
-        Some(Arc::new(song.clone()))
+        loop {
+            let i = getrandom::u32().unwrap() as usize % self.songs.len();
+            let song = &self.songs[i];
+            tracing::debug!("[DirSongProvider] returning {}", song.path.display());
+
+            let mut recent_songs = self.recent_songs.lock().unwrap();
+            if recent_songs.contains(&song.path) {
+                continue;
+            }
+
+            recent_songs.put(song.path.clone(), ());
+            return Some(Arc::new(song.clone()));
+        }
     }
 }
 
