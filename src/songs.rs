@@ -1,0 +1,184 @@
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+
+use async_trait::async_trait;
+use symphonia::core::io::{FromTokio, MediaSource};
+use tokio::{sync::Semaphore, task::JoinSet};
+
+use crate::demuxer::{Demuxer, Metadata};
+
+#[async_trait]
+pub trait Song {
+    fn id(&self) -> String;
+    fn metadata(&self) -> Option<&Metadata>;
+    async fn as_media_source(
+        &self,
+    ) -> eyre::Result<Box<dyn MediaSource<Error = symphonia::core::io::Error> + Sync + 'static>>;
+}
+
+#[async_trait]
+pub trait SongProvider {
+    async fn next(&self) -> Option<Arc<dyn Song>>;
+}
+
+pub struct DirSongProvider {
+    songs: Vec<DirSong>,
+}
+
+#[derive(Debug, Clone)]
+struct DirSong {
+    path: PathBuf,
+    metadata: Metadata,
+}
+
+impl DirSongProvider {
+    pub async fn new(dir: &Path) -> eyre::Result<Self> {
+        let start = Instant::now();
+        let dir = dir.to_path_buf();
+        let (send_file, mut recv_file) = tokio::sync::mpsc::channel(1);
+
+        let walk_task = tokio::task::spawn_blocking(move || {
+            let mut dirs_to_read = VecDeque::new();
+            dirs_to_read.push_back(dir.clone());
+
+            while let Some(dir_to_read) = dirs_to_read.pop_front() {
+                for entry in std::fs::read_dir(&dir_to_read)? {
+                    let entry = entry?;
+                    let path = entry.path();
+
+                    if is_hidden(&path) {
+                        continue;
+                    }
+
+                    let file = std::fs::File::open(&path)?;
+                    let meta = file.metadata()?;
+
+                    if meta.is_dir() {
+                        dirs_to_read.push_back(path.clone());
+                    } else if meta.is_file() {
+                        let _ = send_file.blocking_send((path, file));
+                    } else {
+                        tracing::debug!(
+                            "skipping strange file (not dir or file): {}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+
+            Ok::<_, eyre::Report>(())
+        });
+
+        let meta_task = tokio::task::spawn(async move {
+            const MAX_CONCURRENCY: usize = 16;
+            let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENCY));
+            let mut join_set = JoinSet::new();
+
+            loop {
+                tokio::select! {
+                    file = recv_file.recv() => {
+                        let Some((path, file)) = file else {
+                            // channel closed
+                            break;
+                        };
+
+                        let semaphore = semaphore.clone();
+                        join_set.spawn(async move {
+                            let _permit = semaphore.acquire_owned().await;
+                            Ok::<_, eyre::Report>((path, Self::demux_file(tokio::fs::File::from_std(file)).await?))
+                        });
+                    },
+                };
+            }
+
+            // now just wait for all tasks to end
+            let mut songs = Vec::new();
+            while let Some(res) = join_set.join_next().await {
+                match res? {
+                    Ok((path, metadata)) => {
+                        songs.push(DirSong { path, metadata });
+                    }
+                    Err(err) => tracing::warn!("Error demuxing a file: {err:?}"),
+                }
+            }
+
+            Ok::<_, eyre::Report>(songs)
+        });
+
+        let (walk_res, meta_res) = tokio::join!(walk_task, meta_task);
+
+        walk_res??;
+        let songs = meta_res??;
+
+        tracing::debug!(
+            "Took {}ms to read {} songs",
+            (Instant::now() - start).as_millis(),
+            songs.len()
+        );
+        Ok(Self { songs })
+    }
+
+    async fn demux_file(file: tokio::fs::File) -> eyre::Result<Metadata> {
+        let mut demuxer = Demuxer::from_file(file).await?;
+        demuxer.metadata().await
+    }
+}
+
+#[async_trait]
+impl Song for DirSong {
+    fn id(&self) -> String {
+        self.path.display().to_string()
+    }
+
+    fn metadata(&self) -> Option<&Metadata> {
+        Some(&self.metadata)
+    }
+
+    async fn as_media_source(
+        &self,
+    ) -> eyre::Result<Box<dyn MediaSource<Error = symphonia::core::io::Error> + Sync + 'static>>
+    {
+        Ok(Box::new(FromTokio::new(
+            tokio::fs::File::open(&self.path).await?,
+        )))
+    }
+}
+
+#[async_trait]
+impl SongProvider for DirSongProvider {
+    async fn next(&self) -> Option<Arc<dyn Song>> {
+        let i = getrandom::u32().unwrap() as usize % self.songs.len();
+        let song = &self.songs[i];
+        tracing::debug!("[DirSongProvider] returning {}", song.path.display());
+        Some(Arc::new(song.clone()))
+    }
+}
+
+fn is_hidden(path: &Path) -> bool {
+    // Check for leading dot (Unix convention)
+    let has_leading_dot = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.starts_with('.'))
+        .unwrap_or(false);
+
+    if has_leading_dot {
+        return true;
+    }
+
+    // Check Windows file attributes
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x00000002;
+        if let Ok(metadata) = path.metadata() {
+            return (metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0;
+        }
+    }
+
+    false
+}
