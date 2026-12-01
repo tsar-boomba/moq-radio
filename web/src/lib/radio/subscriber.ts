@@ -1,7 +1,7 @@
-// Subscribes to the radio broadcast and plays it. Mirrors src/subscriber.rs:
-// - "music": groups of frames, the first frame of each group prefixed with a TAF header
+// Radio subscriber, mirrors src/subscriber.rs. Tracks:
+// - "music": first frame of each group starts with a TAF header
 // - "metadata": one JSON frame per song
-// - "cover.<size>": the song's cover art, one track per size (see cover.ts)
+// - "cover.<size>": cover art (see cover.ts)
 // - "stats": station stats
 // - "listeners": heartbeats (see listeners.ts)
 
@@ -29,7 +29,7 @@ export interface SongTags {
 export interface Metadata {
     tags: SongTags;
     duration_micros: number;
-    /** Hash of the song's cover art, or null if it has none. See {@link Radio.cover}. */
+    /** null if no cover */
     cover_hash: string | null;
 }
 
@@ -47,22 +47,20 @@ export type Status = 'connecting' | 'waiting' | 'playing' | 'stopped';
 export interface RadioProps {
     url: string;
     broadcast: string;
-    /** Which cover track to follow. Defaults to 700. */
+    /** Defaults to 700 */
     coverSize?: CoverSize;
 }
 
 export interface Stats {
-    /** Seconds of audio scheduled ahead of the playhead. */
+    /** Seconds */
     buffered: number;
     underruns: number;
     dropped: number;
-    /** Drift correction: playback speed relative to normal, e.g. 1.0005. */
+    /** Drift correction, e.g. 1.0005 */
     rate: number;
-    /** How unevenly music frames arrive; undefined until some have. */
     jitter: JitterStats | undefined;
-    /** Seconds the audio device and its driver add after the worklet (base + output latency). */
+    /** Seconds, base + output latency */
     deviceLatency: number;
-    /** What the relay connection runs over; WebSocket is the TCP fallback. */
     transport: Connection.Transport | undefined;
 }
 
@@ -78,28 +76,18 @@ function emptyStats(): Stats {
     };
 }
 
-/**
- * How late a music group may be, once playing, before it's skipped. Covers the network jitter
- * (around 200-300ms) with room to spare.
- */
+/** How late a group can be before it's skipped */
 const MUSIC_MAX_AGE = Time.Milli(1000);
 
-/**
- * Subscription priorities (higher goes first): music before song info, and cover art last, so
- * a big image arriving with a new song can't hold up its first audio.
- */
+// Higher goes first, cover last so it never holds up audio
 const MUSIC_PRIORITY = 2;
 const METADATA_PRIORITY = 1;
 const COVER_PRIORITY = 0;
 const STATION_PRIORITY = 0;
 
-/** How often `stats` refreshes while playing. */
 const STATS_INTERVAL_MS = 250;
 
-/**
- * UI-agnostic radio player. State is exposed as `@moq/signals` getters; a UI binds to them
- * (see bridge.svelte.ts for Svelte) and calls `start`/`stop`/`volume`.
- */
+/** UI-agnostic player, state is exposed as signals (see bridge.svelte.ts) */
 export class Radio {
     readonly #props: RadioProps;
 
@@ -107,21 +95,16 @@ export class Radio {
     readonly #metadataSig = new Signals.Signal<Metadata | undefined>(undefined);
     readonly #codecSig = new Signals.Signal<Taf | undefined>(undefined);
     readonly #statsSig = new Signals.Signal<Stats>(emptyStats());
-    /** The newest cover received, whichever song it belongs to. */
+    /** Newest cover, might not match the current song yet */
     readonly #latestCoverSig = new Signals.Signal<Cover | undefined>(undefined);
     readonly #stationSig = new Signals.Signal<StationStats | undefined>(undefined);
 
     readonly status: Signals.Getter<Status> = this.#statusSig;
-    /** The song playing now. */
     readonly metadata: Signals.Getter<Metadata | undefined> = this.#metadataSig;
-    /** The format of the audio playing now. */
     readonly codec: Signals.Getter<Taf | undefined> = this.#codecSig;
     readonly stats: Signals.Getter<Stats> = this.#statsSig;
     readonly station: Signals.Getter<StationStats | undefined> = this.#stationSig;
-    /**
-     * The cover of the song playing now; undefined if it has none, or it hasn't arrived yet.
-     * Covers come on their own track, so one is only shown once it matches the metadata.
-     */
+    /** Only set once the cover matches the current song */
     readonly cover: Signals.Getter<Cover | undefined> = new Signals.Derived(
         [this.#metadataSig, this.#latestCoverSig],
         (meta, cover) => (cover && meta?.cover_hash === cover.hash ? cover : undefined),
@@ -133,25 +116,24 @@ export class Radio {
     #output?: AudioOutput;
     #decoder?: Decoder;
     readonly #jitter = new JitterMeter();
-    /** Bumped whenever playback is reset, so audio from before can be told apart and dropped. */
+    /** Bumped on reset so stale audio gets dropped */
     #epoch = 0;
     #connection?: Connection;
     #request?: Origin.Requesting;
     #unwatch?: () => void;
     #unwatchConnection?: () => void;
-    /** Aborts the session for the current broadcast. */
     #session?: AbortController;
 
     constructor(props: RadioProps) {
         this.#props = props;
     }
 
-    /** Must be called from a user gesture, so the AudioContext may start. */
+    /** Must be called from a user gesture */
     async start() {
         if (this.#ctx) return;
         const ctx = new AudioContext({ latencyHint: 'playback' });
         this.#ctx = ctx;
-        // Created before any await, so the media element starts within the user gesture.
+        // before any await so it's still in the user gesture
         this.#output = new AudioOutput(ctx);
         this.#output.volume = this.#volume;
         this.#status('connecting');
@@ -172,8 +154,7 @@ export class Radio {
             else if (!this.#request?.active.peek()) this.#status('waiting');
         });
 
-        // Follows the broadcast across publisher restarts: `active` drops to undefined when the
-        // publisher goes away and comes back with a new consumer when it returns.
+        // follows publisher restarts
         this.#request = origin.request(Path.from(this.#props.broadcast));
         this.#unwatch = this.#request.active.subscribe((b) => this.#follow(b));
         this.#follow(this.#request.active.peek());
@@ -248,7 +229,6 @@ export class Radio {
 
         this.#session?.abort();
         this.#session = undefined;
-        // Drop what was buffered or is still being decoded for the previous broadcast.
         this.#epoch++;
         this.#output?.reset(this.#epoch);
         this.#jitter.reset();
@@ -267,8 +247,7 @@ export class Radio {
     }
 
     async #run(broadcast: Broadcast.Consumer, signal: AbortSignal) {
-        // Join at the live edge: a max age of 0 asks only for the latest group, not the
-        // relay's cached backlog. #runMusic raises it once the first group arrives.
+        // max age 0 so we join at the live edge, raised after the first group
         const music = broadcast
             .track('music')
             .subscribe({ maxAge: Time.Milli(0), priority: MUSIC_PRIORITY });
@@ -313,9 +292,7 @@ export class Radio {
             const group = await sub.recvGroup();
             if (!group || signal.aborted) return;
             if (!joined) {
-                // Now that we're at the live edge, tolerate late groups instead of skipping
-                // every group that isn't the latest. The floor keeps the larger max age from
-                // reaching back to groups before the one we joined at.
+                // joined, so tolerate late groups but not ones from before we joined
                 sub.update({
                     priority: MUSIC_PRIORITY,
                     maxAge: MUSIC_MAX_AGE,
@@ -331,7 +308,7 @@ export class Radio {
                     decoder.decode(frame.payload, frame.timestamp.asMicros(), position === 0);
                 }
             } catch (err) {
-                // A group the relay or our cache dropped (too old, evicted): carry on with the next.
+                // dropped group (too old or evicted), just skip it
                 if (signal.aborted) return;
                 console.debug('skipping dropped group', err);
             } finally {

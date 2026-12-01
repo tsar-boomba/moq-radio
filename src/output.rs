@@ -143,10 +143,7 @@ impl Shared {
         queued
     }
 
-    /// Fills `out` (interleaved, `channels` per frame) from the queue, with silence while
-    /// buffering. Running dry starts buffering again, so playback resumes in one piece rather
-    /// than packet by packet. Mono devices get the average of both channels; extra channels
-    /// get silence.
+    /// Fills `out` (interleaved), silence while buffering. Running dry starts buffering again
     fn pull<T: SizedSample + FromSample<f32>>(&self, out: &mut [T], device_channels: usize) {
         let mut ran_dry = false;
         {
@@ -198,8 +195,7 @@ pub struct CpalOut {
 }
 
 impl CpalOut {
-    /// Opens the default output device at its own rate and starts playing: silence, until
-    /// enough has been written to buffer against network jitter.
+    /// Opens the default output device at its own rate
     pub fn new() -> eyre::Result<Self> {
         let device = cpal::default_host()
             .default_output_device()
@@ -241,8 +237,7 @@ impl CpalOut {
         })
     }
 
-    /// Queues `audio` for playback, resampling it to the device's rate if needed. Waits while
-    /// the queue is full.
+    /// Waits while the queue is full
     pub async fn write(&mut self, audio: &AudioBuffer<f32>) -> eyre::Result<()> {
         let rate = audio.spec().rate();
         self.frames.clear();

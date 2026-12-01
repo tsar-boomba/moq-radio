@@ -1,13 +1,7 @@
-// Audio output processor: runs on the audio rendering thread.
-//
-// Decoded audio arrives as planar chunks at the song's own sample rate and goes into a ring
-// buffer. Each render quantum reads from it through one windowed-sinc resampler, so the stream
-// stays continuous across chunks and sample-rate changes are handled in one place. The resampler
-// also corrects clock drift between the publisher and this device: it plays a hair faster or
-// slower (at most MAX_RATE_ADJUST) to hold the buffer at its target level, instead of dropping
-// or re-buffering audio when the two clocks slowly drift apart.
+// Audio output worklet. Decoded audio goes into a ring buffer and is read out through a sinc
+// resampler, which also nudges the rate to correct clock drift.
 
-// The AudioWorkletGlobalScope isn't in the DOM typings.
+// not in the DOM typings
 declare const sampleRate: number;
 declare class AudioWorkletProcessor {
     readonly port: MessagePort;
@@ -20,55 +14,48 @@ declare function registerProcessor(
 ): void;
 
 export type ToWorklet =
-    /** Decoded audio, planar. Ignored unless `epoch` matches the last reset's. */
+    /** Planar, dropped unless `epoch` matches */
     | { type: 'audio'; epoch: number; sampleRate: number; channels: Float32Array[] }
-    /** Drop everything buffered. Audio from before the reset may still be in flight from the
-     * decoder, so from here on only audio tagged with `epoch` is played. */
+    /** Drop everything buffered */
     | { type: 'reset'; epoch: number }
-    /** Another port to take messages from: the decoder worker's, so audio skips the main thread. */
+    /** Decoder worker's port */
     | { type: 'port'; port: MessagePort };
 
 export interface WorkletStats {
     type: 'stats';
-    /** Seconds of audio buffered ahead of the playhead. */
+    /** Seconds */
     buffered: number;
     underruns: number;
     dropped: number;
-    /** Current drift correction: playback speed relative to normal, e.g. 1.0005. */
+    /** e.g. 1.0005 */
     rate: number;
 }
 
-/** Audio buffered before playback starts, and again after an underrun. Also the target level. */
+/** Also the target buffer level */
 const PREBUFFER_S = 0.4;
 
-/** Chunks that would take the buffer past this are dropped: a cap on latency. */
+/** Chunks past this get dropped */
 const MAX_BUFFER_S = 1.0;
 
-/** Largest drift correction; 0.2% is about 3.5 cents of pitch, far below what's audible. */
+/** 0.2% is ~3.5 cents, not audible */
 const MAX_RATE_ADJUST = 0.002;
 
-/** Drift correction per second of buffer error: 0.1s over target plays 0.1% faster. */
+/** 0.1s over target plays 0.1% faster */
 const RATE_GAIN = 0.01;
 
-/** Time constant of the smoothed buffer level drift correction steers by, in seconds. */
 const LEVEL_SMOOTHING_S = 2;
 
 const STATS_INTERVAL_S = 0.25;
 
-/** Ring buffer capacity in samples per channel; a power of two. ~5.4s at 48kHz. */
+/** Power of two, ~5.4s at 48kHz */
 const CAPACITY = 1 << 18;
 const MASK = CAPACITY - 1;
 
-/** Sinc kernel half-width in samples; the kernel spans 2 * HALF taps. */
 const HALF = 16;
 const TAPS = 2 * HALF;
-/** Kernel phases tabulated between two samples; others are interpolated. */
 const PHASES = 256;
 
-/**
- * Windowed-sinc kernels, by cutoff. Row `p` holds the taps for a read position `p / PHASES`
- * past a sample, for the samples `HALF - 1` before it through `HALF` after it.
- */
+/** Sinc kernels by cutoff, row `p` is the taps for position `p / PHASES` */
 const kernels = new Map<number, Float32Array>();
 
 function kernel(cutoff: number): Float32Array {
@@ -91,14 +78,13 @@ function kernel(cutoff: number): Float32Array {
             table[p * TAPS + t] = v;
             sum += v;
         }
-        // Unity gain at every phase, so the resampler adds no ripple of its own.
+        // normalize to unity gain
         for (let t = 0; t < TAPS; t++) table[p * TAPS + t] /= sum;
     }
     kernels.set(cutoff, table);
     return table;
 }
 
-/** Where the samples written from `at` on switch to `rate`. */
 interface RateMark {
     at: number;
     rate: number;
@@ -107,14 +93,12 @@ interface RateMark {
 class OutputProcessor extends AudioWorkletProcessor {
     readonly #left = new Float32Array(CAPACITY);
     readonly #right = new Float32Array(CAPACITY);
-    /** Samples written so far; an absolute index into the stream. */
     #written = 0;
-    /** Read position in the stream, in source samples; fractional. */
+    /** Fractional */
     #read = 0;
     #marks: RateMark[] = [];
     #playing = false;
     #epoch = 0;
-    /** The resampling kernel for {@link #tableRate}. */
     #table = kernel(1);
     #tableRate = sampleRate;
 
@@ -149,13 +133,11 @@ class OutputProcessor extends AudioWorkletProcessor {
         }
     }
 
-    /** The source rate at the read position. */
     get #sourceRate(): number {
         while (this.#marks.length > 1 && this.#marks[1].at <= this.#read) this.#marks.shift();
         return this.#marks[0]?.rate ?? sampleRate;
     }
 
-    /** Seconds buffered ahead of the read position. */
     get #buffered(): number {
         return Math.max(0, this.#written - this.#read) / this.#sourceRate;
     }
@@ -179,8 +161,7 @@ class OutputProcessor extends AudioWorkletProcessor {
         this.#written += frames;
 
         if (!this.#playing && this.#buffered >= PREBUFFER_S) {
-            // Nothing is playing yet, so a backlog beyond the prebuffer (from joining, or a burst
-            // after a stall) can be skipped without a sound: start at the target level.
+            // not playing yet so skip any extra backlog
             this.#read = Math.max(this.#read, this.#written - PREBUFFER_S * this.#sourceRate);
             this.#level = PREBUFFER_S;
             this.#playing = true;
@@ -203,7 +184,6 @@ class OutputProcessor extends AudioWorkletProcessor {
         const frames = outL.length;
 
         if (this.#playing) this.#render(outL, outR ?? outL, frames);
-        // Otherwise the outputs stay silent (they start zeroed).
 
         this.#sinceStats += frames;
         if (this.#sinceStats >= STATS_INTERVAL_S * sampleRate) {
@@ -222,8 +202,7 @@ class OutputProcessor extends AudioWorkletProcessor {
     }
 
     #render(outL: Float32Array, outR: Float32Array, frames: number) {
-        // Steer toward the target level by the smoothed level, so arrival jitter doesn't wobble
-        // the rate. Faster when there's too much buffered, slower when too little.
+        // steer by the smoothed level so jitter doesn't wobble the rate
         const alpha = frames / (LEVEL_SMOOTHING_S * sampleRate);
         this.#level += alpha * (this.#buffered - this.#level);
         const adjust = (this.#level - PREBUFFER_S) * RATE_GAIN;
@@ -233,14 +212,14 @@ class OutputProcessor extends AudioWorkletProcessor {
             const source = this.#sourceRate;
             const i = Math.floor(this.#read);
             if (i + HALF >= this.#written) {
-                // Ran dry: silence for the rest of this quantum, then prebuffer again.
+                // ran dry, prebuffer again
                 this.#underruns++;
                 this.#playing = false;
                 return;
             }
 
             if (source !== this.#tableRate) {
-                // Below unity when downsampling, so nothing above the output's Nyquist aliases.
+                // lower cutoff when downsampling to avoid aliasing
                 this.#table = kernel(Math.min(1, sampleRate / source));
                 this.#tableRate = source;
             }

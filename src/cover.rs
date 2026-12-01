@@ -1,8 +1,4 @@
-//! Cover art, published as one latest-value track per size.
-//!
-//! Each track's groups hold two frames: a JSON [`Header`], then the image bytes. The header's
-//! hash matches the `cover_hash` in the song's metadata, so a subscriber can tell which song a
-//! cover belongs to (the tracks arrive independently).
+//! Cover art, one latest-value track per size. Groups are a JSON [`Header`] then the image
 
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -18,18 +14,15 @@ use serde::Serialize;
 
 use crate::latest;
 
-/// The sizes published, each as its own track.
 pub const COVER_SIZES: &[CoverSize] = &[
     CoverSize::Original,
     CoverSize::Max(700),
     CoverSize::Max(300),
 ];
 
-/// JPEG quality of downscaled covers.
 const JPEG_QUALITY: u8 = 85;
 
-/// Publisher priority of cover tracks: below music and metadata, so a big image arriving with a
-/// new song doesn't hold up the song's first audio.
+/// Below music and metadata
 pub const COVER_PRIORITY: u8 = 32;
 
 /// Cover art as found in a song file.
@@ -37,9 +30,7 @@ pub const COVER_PRIORITY: u8 = 32;
 pub struct Cover {
     pub data: Bytes,
     pub mime: Option<String>,
-    /// Identifies the image, for matching covers to songs and skipping repeats (an album's songs
-    /// share a cover). Hex of a 64-bit hash of the bytes; only needs to be stable while the
-    /// publisher runs.
+    /// Matches `cover_hash` in the metadata
     pub hash: String,
 }
 
@@ -57,10 +48,8 @@ impl Cover {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverSize {
-    /// The image as embedded in the file, untouched.
     Original,
-    /// Fit within this many pixels on each side, keeping the aspect ratio. Never upscaled: a
-    /// smaller image is published as the original.
+    /// Max pixels per side, never upscaled
     Max(u32),
 }
 
@@ -73,7 +62,6 @@ impl CoverSize {
     }
 }
 
-/// First frame of each cover group.
 #[derive(Debug, Serialize)]
 struct Header<'a> {
     hash: &'a str,
@@ -85,13 +73,11 @@ struct Header<'a> {
 /// The cover tracks of a broadcast.
 pub struct CoverTracks {
     tracks: Vec<(CoverSize, latest::Sender)>,
-    /// Hash of the cover last published, to skip republishing the same image.
     current: Option<String>,
 }
 
 impl CoverTracks {
-    /// Creates a track for each of `sizes`. Returns them and the future that serves them, which
-    /// must be polled for the tracks to work.
+    /// The returned future must be polled
     pub fn create(
         broadcast: &moq_net::broadcast::Producer,
         sizes: &[CoverSize],
@@ -123,8 +109,7 @@ impl CoverTracks {
         ))
     }
 
-    /// Publishes `cover` at every size. A song without a cover publishes nothing: its metadata
-    /// has no `cover_hash`, which tells subscribers to show none.
+    /// No cover publishes nothing, metadata has no `cover_hash` then
     pub async fn update(&mut self, cover: Option<Arc<Cover>>) -> eyre::Result<()> {
         let Some(cover) = cover else {
             return Ok(());
@@ -135,7 +120,7 @@ impl CoverTracks {
 
         let sizes: Vec<CoverSize> = self.tracks.iter().map(|(size, _)| *size).collect();
         let hash = cover.hash.clone();
-        // Decoding and resizing are CPU-heavy; keep them off the async workers.
+        // CPU heavy
         let rendered = tokio::task::spawn_blocking(move || render(&cover, &sizes)).await?;
 
         for ((size, sender), frames) in self.tracks.iter().zip(rendered) {
@@ -150,12 +135,11 @@ impl CoverTracks {
     }
 }
 
-/// The frames of `cover` at each of `sizes`.
 fn render(cover: &Cover, sizes: &[CoverSize]) -> Vec<latest::Frames> {
     let image = match image::load_from_memory(&cover.data) {
         Ok(image) => Some(image),
         Err(err) => {
-            // Publish what we have at every size; the subscriber may still be able to show it.
+            // can't decode, publish as-is anyway
             tracing::warn!(
                 "could not decode cover {}, publishing it as is: {err}",
                 cover.hash
@@ -199,7 +183,6 @@ fn render(cover: &Cover, sizes: &[CoverSize]) -> Vec<latest::Frames> {
         .collect()
 }
 
-/// `image` fit within `px` × `px`, as JPEG.
 fn downscale(image: &DynamicImage, px: u32) -> eyre::Result<(Bytes, (u32, u32))> {
     let resized = image.resize(px, px, FilterType::Lanczos3);
     // JPEG has no alpha channel.
@@ -250,7 +233,6 @@ mod tests {
             ],
         );
 
-        // Original: untouched bytes, mime guessed from them.
         assert_eq!(rendered[0][1], cover.data);
         let h = header(&rendered[0]);
         assert_eq!(h["mime"], "image/png");
@@ -260,7 +242,6 @@ mod tests {
         );
         assert_eq!(h["hash"], cover.hash.as_str());
 
-        // Downscaled to fit, keeping the aspect ratio, as JPEG.
         let h = header(&rendered[1]);
         assert_eq!(h["mime"], "image/jpeg");
         assert_eq!(

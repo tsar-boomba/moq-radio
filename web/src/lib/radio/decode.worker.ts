@@ -1,20 +1,18 @@
-// Decodes music frames off the main thread. Encoded frames come from the main thread; decoded
-// audio goes straight to the output worklet over a MessagePort, never touching the main thread.
+// Decodes off the main thread, output goes straight to the worklet
 
 import type { ToWorklet } from './output.worklet';
 import { decodeTaf, decoderConfig, sameTaf, type Taf } from './taf';
 
 export type ToDecoder =
-    /** The port to the output worklet. Sent once, first. */
+    /** Sent once, first */
     | { type: 'init'; port: MessagePort }
-    /** A music frame. `data` starts with a TAF header when `first` is set. */
+    /** Starts with a TAF header if `first` */
     | { type: 'frame'; data: Uint8Array; timestamp: number; first: boolean }
-    /** Drop decoder state; audio decoded from here on is tagged with `epoch`. */
     | { type: 'reset'; epoch: number };
 
 export type FromDecoder = { type: 'codec'; taf: Taf };
 
-// The DedicatedWorkerGlobalScope isn't in the DOM typings.
+// not in the DOM typings
 const scope = self as unknown as {
     postMessage(msg: FromDecoder): void;
     addEventListener(type: 'message', listener: (e: MessageEvent<ToDecoder>) => void): void;
@@ -22,7 +20,6 @@ const scope = self as unknown as {
 
 let worklet: MessagePort | undefined;
 let decoder: AudioDecoder | undefined;
-/** TAF header the decoder is configured for. */
 let configured: Uint8Array | undefined;
 let epoch = 0;
 
@@ -54,7 +51,7 @@ function decode(payload: Uint8Array, timestamp: number, first: boolean) {
         data = payload.subarray(taf.length);
     }
 
-    // Until a group with a header has configured us, there is nothing to decode with.
+    // not configured until we get a header
     if (decoder?.state !== 'configured') return;
     decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp, data }));
 }
@@ -65,7 +62,7 @@ function configure(taf: Taf) {
         decoder = new AudioDecoder({
             output,
             error: (err) => {
-                // The decoder closes itself on error; the next header recreates it.
+                // closes on error, next header recreates it
                 console.warn('audio decoder error', err);
                 configured = undefined;
             },
@@ -77,7 +74,6 @@ function configure(taf: Taf) {
     scope.postMessage({ type: 'codec', taf });
 }
 
-/** Hands decoded audio to the worklet as planar samples. */
 function output(audio: AudioData) {
     try {
         if (!worklet) return;

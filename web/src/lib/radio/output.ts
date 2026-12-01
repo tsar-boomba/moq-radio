@@ -1,7 +1,4 @@
-// Plays decoded audio through an AudioWorklet (see output.worklet.ts), which buffers it,
-// resamples it to the device rate and corrects clock drift on the audio thread. The audio
-// itself comes straight from the decoder worker (see decoder.ts); this side sets up the graph
-// and relays control messages and stats.
+// Sets up the output worklet (see output.worklet.ts), audio comes straight from the decoder worker
 
 import type { ToWorklet, WorkletStats } from './output.worklet';
 // oxlint-disable-next-line import/default -- a Vite import: the bundled worklet's URL, not the module
@@ -11,22 +8,17 @@ export class AudioOutput {
     readonly ctx: AudioContext;
     readonly #gain: GainNode;
     /**
-     * A silent, looping media element played alongside the graph. Browsers only count media
-     * elements as "playing media", so this is what gets the page OS media controls and Media
-     * Session. The actual audio goes straight to `ctx.destination`: routing it through the
-     * element (via a MediaStream) puts it on a second clock, and Chrome's drift correction
-     * between the two is audible as pitch wobble and crackles while they settle.
+     * Silent media element so we get OS media controls. Routing the real audio through it
+     * causes pitch wobble and crackles in Chrome.
      */
     readonly #anchor: HTMLAudioElement;
     #node?: AudioWorkletNode;
-    /** Resolves once the worklet is loaded; connect the decoder after this. */
+    /** Connect the decoder after this */
     readonly ready: Promise<void>;
 
-    /** Seconds of audio buffered ahead of the playhead. */
     buffered = 0;
     underruns = 0;
     dropped = 0;
-    /** Drift correction: playback speed relative to normal, e.g. 1.0005. */
     rate = 1;
 
     constructor(ctx: AudioContext) {
@@ -53,7 +45,7 @@ export class AudioOutput {
         });
     }
 
-    /** Starts the silent media element. Call within a user gesture, or the browser may refuse. */
+    /** Call within a user gesture */
     play(): Promise<void> {
         return this.#anchor.play();
     }
@@ -62,12 +54,10 @@ export class AudioOutput {
         this.#gain.gain.value = v;
     }
 
-    /** Lets the worklet take audio from `port` (the decoder worker's end of a channel). */
     connect(port: MessagePort) {
         this.#post({ type: 'port', port }, [port]);
     }
 
-    /** Drops everything buffered; from now on only audio tagged with `epoch` plays. */
     reset(epoch: number) {
         this.#post({ type: 'reset', epoch });
     }
@@ -86,16 +76,12 @@ export class AudioOutput {
     }
 }
 
-/**
- * Length of the silent clip. Chrome may treat media under about 5 seconds as a one-off sound and
- * give it no media controls, so keep it well past that.
- */
+/** Chrome gives no media controls to clips under ~5s */
 const SILENCE_S = 10;
 const SILENCE_RATE = 8000;
 
 let silence: string | undefined;
 
-/** Object URL of a silent 8-bit mono WAV, made once and reused. */
 function silenceUrl(): string {
     if (silence) return silence;
 

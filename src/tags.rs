@@ -38,8 +38,7 @@ pub enum YearKind {
 }
 
 impl Years {
-    /// Records a date or year tag's value, if it starts with a year and nothing of this kind was
-    /// seen yet.
+    /// First one wins
     pub fn add(&mut self, kind: YearKind, value: &str) {
         let slot = match kind {
             YearKind::Release => &mut self.release,
@@ -54,7 +53,7 @@ impl Years {
         }
     }
 
-    /// Records a year tag's value, if it's non-zero and nothing of this kind was seen yet.
+    /// First non-zero one wins
     pub const fn add_year(&mut self, kind: YearKind, year: u16) {
         let slot = match kind {
             YearKind::Release => &mut self.release,
@@ -82,8 +81,7 @@ impl Years {
     }
 }
 
-/// The year a date starts with: its first four characters, if they're digits and not 0000.
-/// Covers "2025", "2025-10-31" and yt-dlp's "20251031".
+/// Covers "2025", "2025-10-31" and yt-dlp's "20251031"
 #[must_use]
 pub fn year_from_date(s: &str) -> Option<u16> {
     let b = s.trim().as_bytes();

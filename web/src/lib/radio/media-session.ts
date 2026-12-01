@@ -1,10 +1,9 @@
-// Connects a Radio to the Media Session API: song info for OS media controls, lock screens and
-// hardware media keys, and play/pause/stop from them back to the radio.
+// Media Session API integration
 
 import type { Cover } from './cover';
 import type { Metadata, Radio } from './subscriber';
 
-/** Keeps `navigator.mediaSession` in sync with `radio`. Returns a function that unbinds it. */
+/** Returns an unbind function */
 export function bindMediaSession(radio: Radio): () => void {
     if (!('mediaSession' in navigator)) return () => {};
     const session = navigator.mediaSession;
@@ -14,8 +13,7 @@ export function bindMediaSession(radio: Radio): () => void {
         session.metadata = meta ? toMediaMetadata(meta, radio.cover.peek()) : null;
     };
     const updateStatus = () => {
-        // A live stream has no pause; stopping is the closest thing, so report it as paused
-        // to keep the play control available.
+        // report paused when stopped so the play button stays
         session.playbackState = radio.status.peek() === 'stopped' ? 'paused' : 'playing';
     };
 
@@ -31,7 +29,7 @@ export function bindMediaSession(radio: Radio): () => void {
         ['play', () => void radio.start().catch((err) => console.error('radio start failed', err))],
         ['pause', () => radio.stop()],
         ['stop', () => radio.stop()],
-        // Nothing to seek or skip in a live broadcast.
+        // can't seek or skip live
         ['seekbackward', null],
         ['seekforward', null],
         ['seekto', null],
@@ -66,7 +64,6 @@ function toArtwork(cover: Cover): MediaImage {
     return image;
 }
 
-/** Browsers throw for actions they don't support; those are simply skipped. */
 function setHandler(
     session: MediaSession,
     action: MediaSessionAction,
@@ -75,6 +72,6 @@ function setHandler(
     try {
         session.setActionHandler(action, handler);
     } catch {
-        // Unsupported action.
+        // unsupported
     }
 }

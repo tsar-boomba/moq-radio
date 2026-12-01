@@ -65,9 +65,7 @@ impl Subscriber {
                 while let Some(mut group) = music_sub.recv_group().await? {
                     tracing::trace!("sub recv new group");
                     if !joined {
-                        // Now that we're at the live edge, tolerate late groups instead of
-                        // skipping every group that isn't the latest. The floor keeps the
-                        // larger max age from reaching back before the group we joined at.
+                        // joined, so tolerate late groups but not ones from before we joined
                         music_sub.update(
                             Subscription::default()
                                 .with_max_age(MUSIC_MAX_AGE)
@@ -125,8 +123,7 @@ impl Subscriber {
                         )) {
                             Ok(audio) => audio,
                             Err(err) => {
-                                // One bad packet (a truncated last frame, say) shouldn't stop
-                                // playback: skip it, like Symphonia's own player does.
+                                // skip bad packets like symphonia's player does
                                 tracing::warn!(
                                     "skipping packet that failed to decode ({} bytes, ts {:?}): {err}",
                                     codec_data.len(),
@@ -162,12 +159,11 @@ impl Subscriber {
     }
 }
 
-/// How late a music group may be, once playing, before it's skipped.
+/// How late a group can be before it's skipped
 const MUSIC_MAX_AGE: Duration = Duration::from_secs(1);
 
-/// First wait between attempts to subscribe; doubles after each failure.
+/// Doubles after each failure
 const RETRY_START: Duration = Duration::from_millis(250);
-/// Longest wait between attempts to subscribe.
 const RETRY_MAX: Duration = Duration::from_secs(5);
 
 struct Subscriptions {
@@ -176,8 +172,7 @@ struct Subscriptions {
     listeners_track: moq_net::track::Consumer,
 }
 
-/// Subscribes to the music track, retrying while the broadcast or track isn't there yet:
-/// before the session connects or the publisher announces, and between publisher restarts.
+/// Retries until the broadcast is there
 async fn subscribe_music(origin: &moq_net::origin::Consumer) -> eyre::Result<Subscriptions> {
     let mut wait = RETRY_START;
     loop {
@@ -186,8 +181,7 @@ async fn subscribe_music(origin: &moq_net::origin::Consumer) -> eyre::Result<Sub
             let music_track = broadcast.track("music")?;
             let meta_track = broadcast.track("metadata")?;
 
-            // Join at the live edge: a max age of zero asks only for the latest group, not
-            // the relay's cached backlog. The music task raises it once the first group arrives.
+            // max age 0 so we join at the live edge, raised after the first group
             let music_sub = music_track
                 .subscribe(Subscription::default().with_max_age(Duration::ZERO))
                 .await?;
@@ -216,8 +210,7 @@ async fn subscribe_music(origin: &moq_net::origin::Consumer) -> eyre::Result<Sub
     }
 }
 
-/// Whether `err` means the broadcast or track isn't published (yet), so trying again later
-/// may work.
+/// Broadcast or track not published (yet)
 fn not_there_yet(err: &moq_net::Error) -> bool {
     use moq_net::{Error, StreamError};
     matches!(
@@ -228,9 +221,7 @@ fn not_there_yet(err: &moq_net::Error) -> bool {
     )
 }
 
-/// Whether `err` means only this group was dropped, so the next one can be read. A group
-/// dropped locally gives `Old` or `Evicted`; one the relay dropped arrives as the same
-/// codes on the group's stream.
+/// Only this group was dropped, locally or by the relay
 fn group_dropped(err: &moq_net::Error) -> bool {
     use moq_net::{Error, StreamError};
     matches!(

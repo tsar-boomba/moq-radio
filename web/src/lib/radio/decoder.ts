@@ -1,5 +1,4 @@
-// Main-thread handle on the decoder worker (decode.worker.ts). Forwards encoded music frames to
-// it; the worker sends decoded audio straight to the output worklet.
+// Main thread handle for decode.worker.ts
 
 import type { FromDecoder, ToDecoder } from './decode.worker';
 import type { AudioOutput } from './output';
@@ -8,7 +7,7 @@ import type { Taf } from './taf';
 export class Decoder {
     readonly #worker: Worker;
 
-    /** `output` must be ready. `onCodec` is called whenever the stream's format changes. */
+    /** `output` must be ready */
     constructor(output: AudioOutput, onCodec: (taf: Taf) => void) {
         this.#worker = new Worker(new URL('./decode.worker.ts', import.meta.url), {
             type: 'module',
@@ -23,14 +22,12 @@ export class Decoder {
         this.#post({ type: 'init', port: channel.port2 }, [channel.port2]);
     }
 
-    /** `payload` starts with a TAF header when `first` is set. */
     decode(payload: Uint8Array, timestamp: number, first: boolean) {
-        // Copy: frame payloads are shared with other readers, and this one is transferred.
+        // copy, payloads are shared and this gets transferred
         const data = payload.slice();
         this.#post({ type: 'frame', data, timestamp, first }, [data.buffer]);
     }
 
-    /** Drops decoder state; audio decoded from now on is tagged with `epoch`. */
     reset(epoch: number) {
         this.#post({ type: 'reset', epoch });
     }

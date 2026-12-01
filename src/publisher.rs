@@ -26,10 +26,10 @@ use crate::{
     taf::{self, EncodedTaf},
 };
 
-/// How far behind schedule the publisher may fall before it stops catching up.
+/// How far behind before we stop catching up
 const MAX_BEHIND: Duration = Duration::from_millis(500);
 
-/// How long the track may go without subscribers before the publisher stops writing to it.
+/// Stop writing after this long with no subscribers
 const IDLE_AFTER: Duration = Duration::from_secs(30);
 
 /// Min time between stats updates
@@ -104,18 +104,13 @@ impl Publisher {
 
         let pub_fut = async move {
             let mut writer = PacketWriter::new(&music_track);
-            // When the next packet is due. Advanced by each packet's duration rather than
-            // sleeping for it, so sleep overshoot doesn't add up and slow the stream down.
+            // advanced by packet duration so sleep overshoot doesn't add up
             let mut next_due = Instant::now();
-            // `next_due` as wall-clock microseconds, which frames are stamped with: when each
-            // packet goes out. Runs straight through song changes and only jumps when the pacing
-            // resyncs, so subscribers can measure delay and jitter as arrival minus timestamp.
+            // wall clock version of `next_due`, frames are stamped with it for jitter measuring
             let mut due_micros = wall_micros()?;
-            // When the track last had a subscriber.
             let mut last_demand = Instant::now();
             let mut last_metadata = Arc::new(Metadata::default());
-            // Not writing packets, since nobody has subscribed for `IDLE_AFTER`. Songs keep
-            // playing on schedule either way, like a radio station nobody is tuned in to.
+            // songs keep playing on schedule while idle, we just don't write
             let mut idle = false;
 
             loop {
@@ -138,7 +133,7 @@ impl Publisher {
                     idle = no_demand;
                     if idle {
                         tracing::info!("no subscribers for {IDLE_AFTER:?}, pausing writes");
-                        // Finish the open group, so writing resumes with a new one (and a TAF).
+                        // so we resume with a new group (and TAF)
                         writer.reset()?;
                     } else {
                         tracing::info!("subscriber joined, resuming writes");
@@ -148,8 +143,7 @@ impl Publisher {
                     writer.write_packet(&packet, due_micros).await?;
                 }
 
-                // After a stall (a slow song load, say), start the clock again rather than
-                // bursting out everything that's overdue.
+                // resync after a stall instead of bursting
                 let now = Instant::now();
                 if now.saturating_duration_since(next_due) > MAX_BEHIND {
                     next_due = now;
@@ -162,7 +156,6 @@ impl Publisher {
         };
 
         let meta_fut = async move {
-            // Until the first song starts, joiners get empty metadata.
             meta_sender.send_replace(Some(json_frames(&Metadata::default())?));
             loop {
                 let Some(meta) = recv_latest(&mut new_song_recv).await else {
@@ -241,17 +234,12 @@ impl Publisher {
     }
 }
 
-/// Publisher priorities, only used to break ties between equally prioritized subscriptions:
-/// music first, so song info and especially cover art never hold up audio.
+/// Only break ties between subscriber priorities
 const MUSIC_PRIORITY: u8 = 192;
 const META_PRIORITY: u8 = 96;
 const STATS_PRIORITY: u8 = 64;
 
-/// Now, in microseconds since the Unix epoch.
-///
-/// Not `Timestamp::now()`: moq-net deliberately anchors that at 2020 minus a random offset of up
-/// to ~69 s, so it can't be compared with a subscriber's clock. Derived from a monotonic clock
-/// after the first call, so a wall-clock adjustment can't make it jump.
+/// Unix µs. `Timestamp::now()` is anchored at 2020 with a random offset so can't use that
 fn wall_micros() -> eyre::Result<u64> {
     static ANCHOR: LazyLock<(std::time::Instant, SystemTime)> =
         LazyLock::new(|| (std::time::Instant::now(), SystemTime::now()));
@@ -266,8 +254,7 @@ fn json_frames(value: &impl Serialize) -> eyre::Result<latest::Frames> {
     Ok(Arc::from([Bytes::from(serde_json::to_vec(value)?)]))
 }
 
-/// The next song's metadata, skipping any that were superseded before we got to them. `None`
-/// once the sender is gone.
+/// Skips lagged metadata, `None` once closed
 async fn recv_latest(recv: &mut broadcast::Receiver<Arc<Metadata>>) -> Option<Arc<Metadata>> {
     loop {
         match recv.recv().await {
@@ -365,7 +352,6 @@ impl<'a> PacketWriter<'a> {
         Ok(())
     }
 
-    /// Writes `packet` as a frame stamped `timestamp_micros` (wall clock).
     async fn write_packet(&mut self, packet: &Packet, timestamp_micros: u64) -> eyre::Result<()> {
         let packet_taf = taf::encode(packet.params())?;
         if self.last_taf != packet_taf {

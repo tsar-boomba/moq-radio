@@ -39,12 +39,10 @@ pub struct Metadata {
     #[serde(skip)]
     time_base: TimeBase,
     duration_micros: u64,
-    /// The song's cover art. Only set for the song being played, not for library scans, so
-    /// the library doesn't hold every cover in memory.
+    /// Only set for the playing song so the library doesn't hold every cover
     #[serde(skip)]
     cover: Option<Arc<Cover>>,
-    /// [`Cover::hash`] of [`Self::cover`], which the cover tracks' headers carry too, so
-    /// subscribers can tell which song a cover belongs to.
+
     cover_hash: Option<String>,
 }
 
@@ -123,7 +121,7 @@ impl Demuxer {
         Ok(meta)
     }
 
-    /// The song's embedded cover art: the front cover, or else the first picture.
+    /// Front cover, or else the first picture
     pub fn cover(&mut self) -> Option<Cover> {
         let mut log = self.format_reader.metadata();
         let rev = log.skip_to_latest()?;
@@ -211,8 +209,7 @@ impl Deref for Packet {
     }
 }
 
-/// Whether a raw key is an `ARTISTS` tag: Vorbis `ARTISTS`, or MP4's freeform
-/// `com.apple.iTunes:ARTISTS`, which Symphonia maps to the ordinary artist tag.
+/// Vorbis `ARTISTS` or MP4's `com.apple.iTunes:ARTISTS`
 fn is_artists_key(key: &str) -> bool {
     let name = key.rsplit(':').next().unwrap_or(key);
     name.eq_ignore_ascii_case("ARTISTS")
@@ -225,7 +222,7 @@ fn raw_str(value: &RawValue) -> Option<&str> {
     }
 }
 
-/// Adds every tag the library uses to `out`. Years go to `years`; resolve them once every tag is in.
+/// Resolve `years` once every tag is in
 fn collect_tags(tags: &[Tag], out: &mut SongTags, years: &mut Years) {
     for tag in tags {
         let key = tag.raw.key.as_str();
