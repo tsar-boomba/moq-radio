@@ -1,50 +1,50 @@
 <script lang="ts">
-    import { onMount } from 'svelte'
-    import { reactive } from './lib/bridge.svelte'
-    import { bindMediaSession, Radio } from './lib/radio'
+    import { onMount } from 'svelte';
+    import { reactive } from './lib/bridge.svelte';
+    import { bindMediaSession, Radio } from './lib/radio';
 
     const radio = new Radio({
         url: 'https://cdn.moq.dev/anon/moq-radio/test',
         broadcast: 'ibomb',
-    })
+    });
 
-    const status = reactive(radio.status)
-    const metadata = reactive(radio.metadata)
-    const codec = reactive(radio.codec)
-    const stats = reactive(radio.stats)
-    const cover = reactive(radio.cover)
+    const status = reactive(radio.status);
+    const metadata = reactive(radio.metadata);
+    const codec = reactive(radio.codec);
+    const stats = reactive(radio.stats);
+    const cover = reactive(radio.cover);
 
-    let volume = $state(1)
+    let volume = $state(1);
     $effect(() => {
-        radio.volume = volume
-    })
+        radio.volume = volume;
+    });
 
     onMount(() => {
-        const unbind = bindMediaSession(radio)
+        const unbind = bindMediaSession(radio);
         return () => {
-            unbind()
-            radio.stop()
-        }
-    })
+            unbind();
+            radio.stop();
+        };
+    });
 
-    const tags = $derived(metadata.current?.tags)
-    const jitter = $derived(stats.current.jitter)
+    const tags = $derived(metadata.current?.tags);
+    const jitter = $derived(stats.current.jitter);
     const artists = $derived(
         tags ? (tags.artists.length ? tags.artists : tags.album_artists).join(', ') : '',
-    )
+    );
 
     function toggle() {
-        if (status.current === 'stopped') radio.start().catch((err) => console.error(err))
-        else radio.stop()
+        if (status.current === 'stopped') radio.start().catch((err) => console.error(err));
+        else radio.stop();
     }
 
     function ms(value: number): string {
-        return Number.isNaN(value) ? '-' : `${Math.round(value)} ms`
+        return Number.isNaN(value) ? '-' : `${Math.round(value)} ms`;
     }
 
     function duration(micros: number): string {
-        const s = Math.round(micros / 1e6)
-        return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+        const s = Math.round(micros / 1e6);
+        return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
     }
 </script>
 

@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use clap::Parser;
 #[cfg(feature = "subscriber")]
@@ -10,7 +10,11 @@ use moq_radio::{
 
 #[derive(Debug, clap::Parser)]
 enum Command {
-    Publish {},
+    Publish {
+        /// Folder of songs to play.
+        #[arg(long, default_value = "/Users/ibomb/radio")]
+        songs: PathBuf,
+    },
     #[cfg(feature = "subscriber")]
     Subscribe {},
 }
@@ -26,13 +30,11 @@ async fn main() -> eyre::Result<()> {
     let session_fut = run_session(origin.clone(), matches!(command, Command::Publish { .. }));
     let media_fut = async {
         match command {
-            Command::Publish {} => {
+            Command::Publish { songs } => {
                 run_publisher(
                     origin,
                     PublisherConfig {
-                        songs: Arc::new(
-                            DirSongProvider::new(Path::new("/Users/ibomb/radio")).await?,
-                        ),
+                        songs: Arc::new(DirSongProvider::new(&songs).await?),
                     },
                 )
                 .await
