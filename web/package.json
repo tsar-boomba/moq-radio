@@ -3,7 +3,6 @@
     "version": "0.0.0",
     "private": true,
     "type": "module",
-    "packageManager": "pnpm@12.25.1",
     "scripts": {
         "dev": "vite",
         "build": "vite build",
@@ -27,5 +26,6 @@
         "svelte-check": "^4.7.8",
         "typescript": "~6.0.3",
         "vite": "^8.4.0"
-    }
+    },
+    "packageManager": "pnpm@12.25.1"
 }
