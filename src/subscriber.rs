@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use eyre::{eyre};
-use moq_net::{track::Subscription};
+use moq_net::track::{Position, Subscription};
 use symphonia::core::packet::PacketRef;
 
 use crate::{RADIO_BROADCAST, decoder::Decoder, demuxer::Metadata, output::CpalOut, taf};
@@ -60,9 +60,21 @@ impl Subscriber {
         };
 
         let music_fut = async move {
+            let mut joined = false;
             loop {
                 while let Some(mut group) = music_sub.recv_group().await? {
                     tracing::trace!("sub recv new group");
+                    if !joined {
+                        // Now that we're at the live edge, tolerate late groups instead of
+                        // skipping every group that isn't the latest. The floor keeps the
+                        // larger max age from reaching back before the group we joined at.
+                        music_sub.update(
+                            Subscription::default()
+                                .with_max_age(MUSIC_MAX_AGE)
+                                .with_start(Position::group(group.sequence)),
+                        )?;
+                        joined = true;
+                    }
                     let mut first_frame = true;
 
                     loop {
@@ -146,6 +158,9 @@ impl Subscriber {
     }
 }
 
+/// How late a music group may be, once playing, before it's skipped.
+const MUSIC_MAX_AGE: Duration = Duration::from_secs(1);
+
 /// First wait between attempts to subscribe; doubles after each failure.
 const RETRY_START: Duration = Duration::from_millis(250);
 /// Longest wait between attempts to subscribe.
@@ -167,8 +182,10 @@ async fn subscribe_music(origin: &moq_net::origin::Consumer) -> eyre::Result<Sub
             let music_track = broadcast.track("music")?;
             let meta_track = broadcast.track("metadata")?;
 
+            // Join at the live edge: a max age of zero asks only for the latest group, not
+            // the relay's cached backlog. The music task raises it once the first group arrives.
             let music_sub = music_track
-                .subscribe(Subscription::default().with_max_age(Duration::from_secs(1)))
+                .subscribe(Subscription::default().with_max_age(Duration::ZERO))
                 .await?;
 
             // TODO: remove these expects? (should be pretty safe to keep tho)
