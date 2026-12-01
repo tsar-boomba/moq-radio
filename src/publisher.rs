@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use moq_net::{
     Timescale, Timestamp,
@@ -79,6 +82,10 @@ impl Publisher {
             // When the next packet is due. Advanced by each packet's duration rather than
             // sleeping for it, so sleep overshoot doesn't add up and slow the stream down.
             let mut next_due = Instant::now();
+            // `next_due` as wall-clock microseconds, which frames are stamped with: when each
+            // packet goes out. Runs straight through song changes and only jumps when the pacing
+            // resyncs, so subscribers can measure delay and jitter as arrival minus timestamp.
+            let mut due_micros = wall_micros()?;
             // When the track last had a subscriber.
             let mut last_demand = Instant::now();
             let mut last_metadata = Arc::new(Metadata::default());
@@ -113,7 +120,7 @@ impl Publisher {
                     }
                 }
                 if !idle {
-                    writer.write_packet(&packet).await?;
+                    writer.write_packet(&packet, due_micros).await?;
                 }
 
                 // After a stall (a slow song load, say), start the clock again rather than
@@ -121,8 +128,10 @@ impl Publisher {
                 let now = Instant::now();
                 if now.saturating_duration_since(next_due) > MAX_BEHIND {
                     next_due = now;
+                    due_micros = wall_micros()?;
                 }
                 next_due += Duration::from_micros(packet.duration_micros());
+                due_micros += packet.duration_micros();
                 tokio::time::sleep_until(next_due).await;
             }
         };
@@ -176,6 +185,21 @@ impl Publisher {
 /// music first, so song info and especially cover art never hold up audio.
 const MUSIC_PRIORITY: u8 = 192;
 const META_PRIORITY: u8 = 96;
+
+/// Now, in microseconds since the Unix epoch.
+///
+/// Not `Timestamp::now()`: moq-net deliberately anchors that at 2020 minus a random offset of up
+/// to ~69 s, so it can't be compared with a subscriber's clock. Derived from a monotonic clock
+/// after the first call, so a wall-clock adjustment can't make it jump.
+fn wall_micros() -> eyre::Result<u64> {
+    static ANCHOR: LazyLock<(std::time::Instant, SystemTime)> =
+        LazyLock::new(|| (std::time::Instant::now(), SystemTime::now()));
+    let (instant, system) = *ANCHOR;
+    Ok((system + instant.elapsed())
+        .duration_since(UNIX_EPOCH)?
+        .as_micros()
+        .try_into()?)
+}
 
 fn meta_frames(meta: &Metadata) -> eyre::Result<latest::Frames> {
     Ok(Arc::from([Bytes::from(serde_json::to_vec(meta)?)]))
@@ -280,7 +304,8 @@ impl<'a> PacketWriter<'a> {
         Ok(())
     }
 
-    async fn write_packet(&mut self, packet: &Packet) -> eyre::Result<()> {
+    /// Writes `packet` as a frame stamped `timestamp_micros` (wall clock).
+    async fn write_packet(&mut self, packet: &Packet, timestamp_micros: u64) -> eyre::Result<()> {
         let packet_taf = taf::encode(packet.params())?;
         if self.last_taf != packet_taf {
             // Need to start new group.
@@ -302,7 +327,7 @@ impl<'a> PacketWriter<'a> {
 
         frame.extend_from_slice(&packet.data);
         match group.write_frame(
-            Timestamp::from_micros(packet.timestamp_micros())?,
+            Timestamp::from_micros(timestamp_micros)?,
             frame.freeze(),
         ) {
             Ok(()) => {}

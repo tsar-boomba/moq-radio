@@ -1,7 +1,6 @@
 use std::{ops::Deref, sync::Arc};
 
-use eyre::{Context, ContextCompat, eyre};
-use moq_net::Timestamp;
+use eyre::{ContextCompat, eyre};
 use serde::{Deserialize, Serialize};
 use symphonia::core::{
     codecs::audio::{
@@ -30,7 +29,6 @@ const SUPPORTED_CODEC_IDS: &[AudioCodecId] =
 pub struct Demuxer {
     format_reader: Box<dyn FormatReader>,
     metadata: Option<Arc<Metadata>>,
-    last_ts_micros: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -55,7 +53,6 @@ pub struct Packet {
     packet: SymphoniaPacket,
     metadata: Arc<Metadata>,
     duration_micros: u64,
-    timestamp_micros: u64,
 }
 
 impl Demuxer {
@@ -82,10 +79,6 @@ impl Demuxer {
         Ok(Self {
             format_reader,
             metadata: None,
-            last_ts_micros: Timestamp::now()
-                .as_micros()
-                .try_into()
-                .context("now timestamp too big for u64")?,
         })
     }
 
@@ -168,14 +161,11 @@ impl Demuxer {
                     }
 
                     let duration_micros = duration_micros(&metadata.time_base, packet.dur.get());
-                    let timestamp_micros = self.last_ts_micros + duration_micros;
-                    self.last_ts_micros = timestamp_micros;
 
                     return Ok(Some(Packet {
                         packet,
                         metadata,
                         duration_micros,
-                        timestamp_micros,
                     }));
                 }
                 None => return Ok(None),
@@ -210,13 +200,6 @@ impl Packet {
 
     pub fn duration_micros(&self) -> u64 {
         self.duration_micros
-    }
-
-    /// Calculated as when the demuxer was created plus
-    /// the length of all packets before AND _including_
-    /// this one
-    pub fn timestamp_micros(&self) -> u64 {
-        self.timestamp_micros
     }
 }
 
