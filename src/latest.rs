@@ -1,8 +1,10 @@
 //! Tracks that carry one current value, like the song's metadata or cover art, rather than a
 //! stream.
 //!
-//! Each new value is written as a new group. A subscriber that joins mid-song fetches a group
-//! on demand and is answered with the current value, so it doesn't wait for the next change.
+//! Groups are only written while someone wants them: a new value is written as a group if the
+//! track has subscribers, and the current value is written when the first one arrives. With
+//! nobody subscribed, values are just held. A fetch (how a subscriber joining mid-song gets the
+//! current value) is answered on demand either way.
 
 use std::sync::Arc;
 
@@ -30,14 +32,16 @@ pub fn create(
     Ok((sender, serve(track, info, receiver)))
 }
 
-/// Writes a group for every new value in `latest`, and answers each group request with the
-/// current value (an empty group if there is none yet). Returns once `latest`'s sender is gone.
+/// Writes a group for each new value in `latest` while the track has subscribers, and the current
+/// value when they first arrive. Answers each group request with the current value (an empty group
+/// if there is none yet). Returns once `latest`'s sender is gone.
 pub async fn serve(
-    track: track::Producer,
+    mut track: track::Producer,
     info: track::Info,
     mut latest: watch::Receiver<Option<Frames>>,
 ) -> eyre::Result<()> {
     let dynamic = track.dynamic();
+    let mut subscribed = track.subscription().is_some();
     loop {
         tokio::select! {
             changed = latest.changed() => {
@@ -45,7 +49,15 @@ pub async fn serve(
                     return Ok(());
                 }
                 let frames = latest.borrow_and_update().clone();
-                if let Some(frames) = frames {
+                if subscribed && let Some(frames) = frames {
+                    write_group(&mut track.append_group()?, &frames)?;
+                }
+            }
+            subscription = track.subscription_changed() => {
+                let was_subscribed = subscribed;
+                subscribed = subscription?.is_some();
+                // The first subscriber gets the current value without waiting for the next one.
+                if subscribed && !was_subscribed && let Some(frames) = latest.borrow().clone() {
                     write_group(&mut track.append_group()?, &frames)?;
                 }
             }
