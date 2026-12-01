@@ -1,6 +1,12 @@
 use std::{sync::Arc, time::Duration};
 
-use moq_net::{Timescale, Timestamp, bytes::BytesMut, group, origin::Route, track};
+use moq_net::{
+    Timescale, Timestamp,
+    bytes::{Bytes, BytesMut},
+    group,
+    origin::Route,
+    track,
+};
 use tokio::{
     sync::{broadcast, mpsc},
     time::Instant,
@@ -9,7 +15,9 @@ use tracing::debug_span;
 
 use crate::{
     RADIO_BROADCAST,
+    cover::{COVER_PRIORITY, COVER_SIZES, CoverTracks},
     demuxer::{Demuxer, Metadata, Packet},
+    latest,
     songs::SongProvider,
     taf::{self, EncodedTaf},
 };
@@ -42,15 +50,28 @@ impl Publisher {
         let broadcast = self.origin.publish(RADIO_BROADCAST, Route::default())?;
         let music_track = broadcast.create_track(
             "music",
-            track::Info::default().with_timescale(Timescale::MICRO),
+            track::Info::default()
+                .with_timescale(Timescale::MICRO)
+                .with_priority(MUSIC_PRIORITY),
         )?;
-        let mut meta_track = broadcast.create_track(
+        let (meta_sender, meta_serve) = latest::create(
+            &broadcast,
             "metadata",
-            track::Info::default().with_timescale(Timescale::MICRO),
+            track::Info::default()
+                .with_timescale(Timescale::MICRO)
+                .with_priority(META_PRIORITY),
+        )?;
+        let (mut covers, covers_serve) = CoverTracks::create(
+            &broadcast,
+            COVER_SIZES,
+            track::Info::default()
+                .with_timescale(Timescale::MICRO)
+                .with_priority(COVER_PRIORITY),
         )?;
 
         let (packet_sender, mut packet_recv) = mpsc::channel(16);
         let (new_song_send, mut new_song_recv) = broadcast::channel(1);
+        let mut cover_song_recv = new_song_send.subscribe();
         let demux_fut = demux_task(self.songs.clone(), packet_sender);
 
         let pub_fut = async move {
@@ -107,26 +128,23 @@ impl Publisher {
         };
 
         let meta_fut = async move {
-            // Publish new meta to the track/respond to requests for the track
-            let meta_dynamic = meta_track.dynamic();
-            let mut latest_meta = Arc::new(Metadata::default());
-
+            // Until the first song starts, joiners get empty metadata.
+            meta_sender.send_replace(Some(meta_frames(&Metadata::default())?));
             loop {
-                tokio::select! {
-                    new_meta = new_song_recv.recv() => {
-                        let new_meta = new_meta?;
-                        latest_meta = new_meta;
-                        meta_track.write_frame(Timestamp::now(), serde_json::to_vec(&*latest_meta)?)?;
-                    }
-                    request = meta_dynamic.requested_group() => {
-                        let mut group = request?.accept(track::Info::default().with_timescale(Timescale::MICRO))?;
-                        group.write_frame(Timestamp::now(), serde_json::to_vec(&*latest_meta)?).ok();
-                    }
-                }
+                let Some(meta) = recv_latest(&mut new_song_recv).await else {
+                    return Ok::<_, eyre::Report>(());
+                };
+                meta_sender.send_replace(Some(meta_frames(&meta)?));
             }
+        };
 
-            #[allow(unreachable_code)]
-            Ok::<_, eyre::Report>(())
+        let cover_fut = async move {
+            loop {
+                let Some(meta) = recv_latest(&mut cover_song_recv).await else {
+                    return Ok::<_, eyre::Report>(());
+                };
+                covers.update(meta.cover().cloned()).await?;
+            }
         };
 
         tokio::select! {
@@ -139,9 +157,39 @@ impl Publisher {
             meta_res = meta_fut => {
                 tracing::warn!("meta task res: {meta_res:?}");
             }
+            cover_res = cover_fut => {
+                tracing::warn!("cover task res: {cover_res:?}");
+            }
+            serve_res = meta_serve => {
+                tracing::warn!("meta track res: {serve_res:?}");
+            }
+            serve_res = covers_serve => {
+                tracing::warn!("cover tracks res: {serve_res:?}");
+            }
         }
 
         Ok(())
+    }
+}
+
+/// Publisher priorities, only used to break ties between equally prioritized subscriptions:
+/// music first, so song info and especially cover art never hold up audio.
+const MUSIC_PRIORITY: u8 = 192;
+const META_PRIORITY: u8 = 96;
+
+fn meta_frames(meta: &Metadata) -> eyre::Result<latest::Frames> {
+    Ok(Arc::from([Bytes::from(serde_json::to_vec(meta)?)]))
+}
+
+/// The next song's metadata, skipping any that were superseded before we got to them. `None`
+/// once the sender is gone.
+async fn recv_latest(recv: &mut broadcast::Receiver<Arc<Metadata>>) -> Option<Arc<Metadata>> {
+    loop {
+        match recv.recv().await {
+            Ok(meta) => return Some(meta),
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
     }
 }
 

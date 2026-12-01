@@ -11,12 +11,18 @@ use symphonia::core::{
     common::Limit,
     formats::{FormatOptions, FormatReader, TrackType, probe::Hint},
     io::{FromTokio, MediaSource, MediaSourceStream, MediaSourceStreamOptions},
-    meta::{MetadataOptions, RawValue, StandardTag, Tag},
+    meta::{MetadataOptions, RawValue, StandardTag, StandardVisualKey, Tag, Visual},
     packet::Packet as SymphoniaPacket,
     units::TimeBase,
 };
 
-use crate::tags::{SongTags, TAG_LIMIT, YearKind, Years, parse_flag, parse_number};
+use crate::{
+    cover::Cover,
+    tags::{SongTags, TAG_LIMIT, YearKind, Years, parse_flag, parse_number},
+};
+
+/// Embedded pictures bigger than this are skipped.
+const VISUAL_LIMIT: usize = 16 * 1024 * 1024;
 
 const SUPPORTED_CODEC_IDS: &[AudioCodecId] =
     &[CODEC_ID_AAC, CODEC_ID_OPUS, CODEC_ID_FLAC, CODEC_ID_MP3];
@@ -35,6 +41,13 @@ pub struct Metadata {
     #[serde(skip)]
     time_base: TimeBase,
     duration_micros: u64,
+    /// The song's cover art. Only set for the song being played, not for library scans, so
+    /// the library doesn't hold every cover in memory.
+    #[serde(skip)]
+    cover: Option<Arc<Cover>>,
+    /// [`Cover::hash`] of [`Self::cover`], which the cover tracks' headers carry too, so
+    /// subscribers can tell which song a cover belongs to.
+    cover_hash: Option<String>,
 }
 
 #[derive(Clone)]
@@ -62,7 +75,7 @@ impl Demuxer {
                 FormatOptions::default(),
                 MetadataOptions::default()
                     .limit_tag_bytes(Limit::Maximum(TAG_LIMIT))
-                    .limit_visual_bytes(Limit::Maximum(0)),
+                    .limit_visual_bytes(Limit::Maximum(VISUAL_LIMIT)),
             )
             .await?;
 
@@ -117,6 +130,18 @@ impl Demuxer {
         Ok(meta)
     }
 
+    /// The song's embedded cover art: the front cover, or else the first picture.
+    pub fn cover(&mut self) -> Option<Cover> {
+        let mut log = self.format_reader.metadata();
+        let rev = log.skip_to_latest()?;
+        let visuals = &rev.media.visuals;
+        let visual = visuals
+            .iter()
+            .find(|v| v.usage == Some(StandardVisualKey::FrontCover))
+            .or_else(|| visuals.first())?;
+        cover_from_visual(visual)
+    }
+
     pub async fn next_packet(&mut self) -> eyre::Result<Option<Packet>> {
         let track = self
             .format_reader
@@ -126,7 +151,10 @@ impl Demuxer {
         let metadata = match self.metadata.as_ref() {
             Some(metadata) => metadata.clone(),
             None => {
-                let metadata = Arc::new(self.metadata().await?);
+                let mut metadata = self.metadata().await?;
+                metadata.cover = self.cover().map(Arc::new);
+                metadata.cover_hash = metadata.cover.as_ref().map(|c| c.hash.clone());
+                let metadata = Arc::new(metadata);
                 self.metadata = Some(metadata.clone());
                 metadata
             }
@@ -153,6 +181,16 @@ impl Demuxer {
                 None => return Ok(None),
             }
         }
+    }
+}
+
+fn cover_from_visual(visual: &Visual) -> Option<Cover> {
+    (!visual.data.is_empty()).then(|| Cover::new(visual.data.to_vec(), visual.media_type.clone()))
+}
+
+impl Metadata {
+    pub fn cover(&self) -> Option<&Arc<Cover>> {
+        self.cover.as_ref()
     }
 }
 

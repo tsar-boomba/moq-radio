@@ -1,5 +1,7 @@
+pub mod cover;
 pub mod decoder;
 pub mod demuxer;
+pub mod latest;
 #[cfg(feature = "subscriber")]
 pub mod output;
 pub mod publisher;
