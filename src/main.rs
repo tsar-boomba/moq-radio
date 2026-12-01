@@ -20,7 +20,11 @@ enum Command {
         mic: Option<Option<String>>,
     },
     #[cfg(feature = "subscriber")]
-    Subscribe {},
+    Subscribe {
+        /// Audio track to play: music, radio or voice
+        #[arg(long, default_value = "music")]
+        track: String,
+    },
 }
 
 #[tokio::main]
@@ -53,7 +57,9 @@ async fn main() -> eyre::Result<()> {
                 .await
             }
             #[cfg(feature = "subscriber")]
-            Command::Subscribe {} => run_subscriber(origin.consume(), SubscriberConfig {}).await,
+            Command::Subscribe { track } => {
+                run_subscriber(origin.consume(), SubscriberConfig { track }).await
+            }
         }
     };
 

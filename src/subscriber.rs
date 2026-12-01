@@ -10,13 +10,20 @@ use crate::{
 
 pub struct Subscriber {
     origin: moq_net::origin::Consumer,
+    track: String,
 }
 
-pub struct SubscriberConfig {}
+pub struct SubscriberConfig {
+    /// Audio track to play: music, radio or voice
+    pub track: String,
+}
 
 impl Subscriber {
-    pub fn new(origin: moq_net::origin::Consumer, _config: SubscriberConfig) -> Self {
-        Self { origin }
+    pub fn new(origin: moq_net::origin::Consumer, config: SubscriberConfig) -> Self {
+        Self {
+            origin,
+            track: config.track,
+        }
     }
 
     pub async fn run(self) -> eyre::Result<()> {
@@ -24,7 +31,7 @@ impl Subscriber {
             mut music_sub,
             mut meta_sub,
             listeners_track,
-        } = subscribe_music(&self.origin).await?;
+        } = subscribe_music(&self.origin, &self.track).await?;
         let mut decoder = None::<Decoder>;
         let mut decoder_taf = Vec::<u8>::new();
         let mut output = CpalOut::new()?;
@@ -173,12 +180,15 @@ struct Subscriptions {
 }
 
 /// Retries until the broadcast is there
-async fn subscribe_music(origin: &moq_net::origin::Consumer) -> eyre::Result<Subscriptions> {
+async fn subscribe_music(
+    origin: &moq_net::origin::Consumer,
+    track: &str,
+) -> eyre::Result<Subscriptions> {
     let mut wait = RETRY_START;
     loop {
         let attempt = async {
             let broadcast = origin.request_broadcast(RADIO_BROADCAST).await?;
-            let music_track = broadcast.track("music")?;
+            let music_track = broadcast.track(track)?;
             let meta_track = broadcast.track("metadata")?;
 
             // max age 0 so we join at the live edge, raised after the first group

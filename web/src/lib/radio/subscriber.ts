@@ -46,6 +46,9 @@ export interface StationStats {
     live: boolean;
 }
 
+/** Audio tracks a listener can pick between */
+export type AudioTrack = 'music' | 'radio' | 'voice';
+
 export type Status = 'connecting' | 'waiting' | 'playing' | 'stopped';
 
 export interface RadioProps {
@@ -53,6 +56,8 @@ export interface RadioProps {
     broadcast: string;
     /** Defaults to 700 */
     coverSize?: CoverSize;
+    /** Defaults to music */
+    track?: AudioTrack;
 }
 
 export interface Stats {
@@ -102,12 +107,14 @@ export class Radio {
     /** Newest cover, might not match the current song yet */
     readonly #latestCoverSig = new Signals.Signal<Cover | undefined>(undefined);
     readonly #stationSig = new Signals.Signal<StationStats | undefined>(undefined);
+    readonly #trackSig: Signals.Signal<AudioTrack>;
 
     readonly status: Signals.Getter<Status> = this.#statusSig;
     readonly metadata: Signals.Getter<Metadata | undefined> = this.#metadataSig;
     readonly codec: Signals.Getter<Taf | undefined> = this.#codecSig;
     readonly stats: Signals.Getter<Stats> = this.#statsSig;
     readonly station: Signals.Getter<StationStats | undefined> = this.#stationSig;
+    readonly track: Signals.Getter<AudioTrack>;
     /** Only set once the cover matches the current song */
     readonly cover: Signals.Getter<Cover | undefined> = new Signals.Derived(
         [this.#metadataSig, this.#latestCoverSig],
@@ -127,9 +134,20 @@ export class Radio {
     #unwatch?: () => void;
     #unwatchConnection?: () => void;
     #session?: AbortController;
+    /** Just the audio track, so it can be switched without the rest */
+    #audio?: AbortController;
 
     constructor(props: RadioProps) {
         this.#props = props;
+        this.#trackSig = new Signals.Signal<AudioTrack>(props.track ?? 'music');
+        this.track = this.#trackSig;
+    }
+
+    /** Switches the audio track, restarting playback if playing */
+    selectTrack(track: AudioTrack) {
+        if (track === this.#trackSig.peek()) return;
+        this.#trackSig.set(track);
+        if (this.#current && this.#session) this.#startAudio(this.#current, this.#session.signal);
     }
 
     /** Must be called from a user gesture */
@@ -167,6 +185,7 @@ export class Radio {
     stop() {
         clearInterval(this.#statsTimer);
         this.#session?.abort();
+        this.#audio = undefined;
         this.#unwatch?.();
         this.#unwatchConnection?.();
         this.#request?.close();
@@ -251,12 +270,7 @@ export class Radio {
     }
 
     async #run(broadcast: Broadcast.Consumer, signal: AbortSignal) {
-        // max age 0 so we join at the live edge, raised after the first group
-        const music = broadcast
-            .track('music')
-            .subscribe({ maxAge: Time.Milli(0), priority: MUSIC_PRIORITY });
-        signal.addEventListener('abort', () => music.close(), { once: true });
-
+        this.#startAudio(broadcast, signal);
         void followLatest(
             broadcast.track('metadata'),
             { priority: METADATA_PRIORITY, signal },
@@ -286,10 +300,33 @@ export class Radio {
         );
         void heartbeat(broadcast.track(LISTENERS_TRACK), STATION_PRIORITY, signal);
         this.#status('playing');
-        await this.#runMusic(music, signal);
     }
 
-    async #runMusic(sub: Track.Subscriber, signal: AbortSignal) {
+    /** (Re)starts the selected audio track from scratch */
+    #startAudio(broadcast: Broadcast.Consumer, session: AbortSignal) {
+        this.#audio?.abort();
+        this.#epoch++;
+        this.#output?.reset(this.#epoch);
+        this.#jitter.reset();
+        this.#decoder?.reset(this.#epoch);
+        this.#codecSig.set(undefined);
+
+        const audio = new AbortController();
+        this.#audio = audio;
+        session.addEventListener('abort', () => audio.abort(), { once: true });
+
+        const name = this.#trackSig.peek();
+        // max age 0 so we join at the live edge, raised after the first group
+        const sub = broadcast
+            .track(name)
+            .subscribe({ maxAge: Time.Milli(0), priority: MUSIC_PRIORITY });
+        audio.signal.addEventListener('abort', () => sub.close(), { once: true });
+        this.#runAudio(sub, audio.signal).catch((err) => {
+            if (!audio.signal.aborted) console.error(`${name} track failed`, err);
+        });
+    }
+
+    async #runAudio(sub: Track.Subscriber, signal: AbortSignal) {
         const decoder = this.#decoder!;
         let joined = false;
         for (;;) {

@@ -1,5 +1,6 @@
 export {
     Radio,
+    type AudioTrack,
     type Metadata,
     type RadioProps,
     type SongTags,

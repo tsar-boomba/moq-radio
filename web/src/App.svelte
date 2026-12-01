@@ -1,7 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte';
     import { reactive } from './lib/bridge.svelte';
-    import { bindMediaSession, Radio } from './lib/radio';
+    import { bindMediaSession, Radio, type AudioTrack } from './lib/radio';
 
     const radio = new Radio({
         url: 'https://cdn.moq.dev/anon/moq-radio/test',
@@ -14,6 +14,7 @@
     const stats = reactive(radio.stats);
     const cover = reactive(radio.cover);
     const station = reactive(radio.station);
+    const track = reactive(radio.track);
 
     let volume = $state(1);
     $effect(() => {
@@ -57,6 +58,16 @@
         <label>
             Volume
             <input type="range" min="0" max="1" step="0.01" bind:value={volume} />
+        </label>
+        <label>
+            Track
+            <select
+                value={track.current}
+                onchange={(e) => radio.selectTrack(e.currentTarget.value as AudioTrack)}
+            >
+                <option value="music">Music</option>
+                <option value="voice" disabled={!station.current?.voice}>Voice</option>
+            </select>
         </label>
         <span>{status.current}</span>
     </section>
