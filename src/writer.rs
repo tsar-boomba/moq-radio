@@ -25,7 +25,7 @@ const IDLE_AFTER: Duration = Duration::from_secs(30);
 
 pub struct FrameWriter {
     track: track::Producer,
-    /// To the task that writes frames once they're due
+    /// To the task that writes frames once they're due, `delay` after their timestamps
     send: mpsc::UnboundedSender<Queued>,
     last_demand: Instant,
     idle: bool,
@@ -42,7 +42,7 @@ enum Queued {
 }
 
 impl FrameWriter {
-    pub fn new(track: track::Producer) -> Self {
+    pub fn new(track: track::Producer, delay: Duration) -> Self {
         let (send, recv) = mpsc::unbounded_channel();
         let name = track.name().to_owned();
         let groups = GroupWriter {
@@ -52,7 +52,7 @@ impl FrameWriter {
             taf: EncodedTaf::default(),
         };
         tokio::spawn(async move {
-            if let Err(err) = groups.run(recv).await {
+            if let Err(err) = groups.run(recv, delay).await {
                 tracing::error!("writing {name} failed: {err:?}");
             }
         });
@@ -64,7 +64,7 @@ impl FrameWriter {
         }
     }
 
-    /// Goes out [`timeline::PUBLISH_DELAY`] after `timestamp_micros`. Drops frames while nobody's
+    /// Goes out the writer's delay after `timestamp_micros`. Drops frames while nobody's
     /// been subscribed for a while
     pub fn write(
         &mut self,
@@ -118,8 +118,12 @@ struct GroupWriter {
 }
 
 impl GroupWriter {
-    async fn run(mut self, mut recv: mpsc::UnboundedReceiver<Queued>) -> eyre::Result<()> {
-        let delay = timeline::PUBLISH_DELAY.as_micros() as u64;
+    async fn run(
+        mut self,
+        mut recv: mpsc::UnboundedReceiver<Queued>,
+        delay: Duration,
+    ) -> eyre::Result<()> {
+        let delay = delay.as_micros() as u64;
         while let Some(queued) = recv.recv().await {
             match queued {
                 Queued::Frame {

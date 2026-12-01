@@ -32,7 +32,7 @@ const FRAME_MICROS: u64 = 20_000;
 const BITRATE: i32 = 32_000;
 
 /// Mic audio kept buffered to absorb callback jitter
-const TARGET_BUFFER: Duration = Duration::from_millis(40);
+const TARGET_BUFFER: Duration = Duration::from_millis(20);
 /// Drop mic audio past this
 const MAX_BUFFER: Duration = Duration::from_millis(500);
 /// 0.5% max speed adjustment for mic drift
@@ -47,8 +47,13 @@ const CLOSE_DB: f32 = -46.0;
 const HOLD: Duration = Duration::from_millis(400);
 const ATTACK: Duration = Duration::from_millis(10);
 const RELEASE: Duration = Duration::from_millis(100);
-/// Frames held back so the gate can open before speech starts, 100ms
-const LOOKAHEAD_FRAMES: usize = 5;
+/// Frames held back so the gate can open before speech starts, 60ms
+const LOOKAHEAD_FRAMES: usize = 3;
+
+/// How long after its timestamps voice comes out
+pub const LATENCY: Duration = Duration::from_micros(
+    TARGET_BUFFER.as_micros() as u64 + (LOOKAHEAD_FRAMES as u64 + 1) * FRAME_MICROS,
+);
 
 /// Speaking level the auto gain aims for
 const TARGET_DB: f32 = -18.0;
@@ -69,6 +74,7 @@ pub struct Voice {
 pub fn start(
     config: &VoiceConfig,
     track: moq_net::track::Producer,
+    publish_delay: Duration,
 ) -> eyre::Result<(Voice, impl Future<Output = eyre::Result<()>> + use<>)> {
     let mic = Mic::open(config.device.as_deref())?;
     let (frames, _) = broadcast::channel(16);
@@ -77,17 +83,18 @@ pub fn start(
         frames: frames.clone(),
         live,
     };
-    Ok((voice, run(mic, track, frames, live_send)))
+    Ok((voice, run(mic, track, publish_delay, frames, live_send)))
 }
 
 async fn run(
     mic: Mic,
     track: moq_net::track::Producer,
+    publish_delay: Duration,
     frames: broadcast::Sender<VoiceFrame>,
     live: watch::Sender<bool>,
 ) -> eyre::Result<()> {
     let taf = writer::opus_taf(1)?;
-    let mut writer = writer::FrameWriter::new(track);
+    let mut writer = writer::FrameWriter::new(track, publish_delay);
     // not Voip, its speech coder mangles whistles and other tones
     let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Audio)?;
     encoder.set_bitrate(opus::Bitrate::Bits(BITRATE))?;

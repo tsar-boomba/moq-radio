@@ -8,8 +8,32 @@ use std::{
 /// Groups on every track start at multiples of this on the timeline
 pub const GROUP_MICROS: u64 = 250_000;
 
-/// Every track is sent this long after its timestamps. Covers the slowest one, the radio mix
-pub const PUBLISH_DELAY: Duration = Duration::from_millis(300);
+/// Slack for scheduling jitter on top of each stage's own delay
+const MARGIN: Duration = Duration::from_millis(30);
+
+/// Length of a radio mix slot
+const MIX_SLOT: Duration = Duration::from_millis(20);
+
+/// How far behind the timeline the publisher works
+#[derive(Debug, Clone, Copy)]
+pub struct Delays {
+    /// The radio mixes this far behind, so the voice for each slot has arrived
+    pub mix: Duration,
+    /// Every track goes out this long after its timestamps so listeners can switch between them.
+    /// Covers the slowest, the radio mix
+    pub publish: Duration,
+}
+
+impl Delays {
+    /// `voice` is how long voice takes to arrive after its timestamps, if there's a voice track
+    pub fn new(voice: Option<Duration>) -> Self {
+        let mix = voice.unwrap_or_default() + MARGIN;
+        Self {
+            mix,
+            publish: mix + MIX_SLOT + MARGIN,
+        }
+    }
+}
 
 /// Unix µs. `Timestamp::now()` is anchored at 2020 with a random offset so can't use that
 pub fn now_micros() -> eyre::Result<u64> {

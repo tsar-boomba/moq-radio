@@ -22,9 +22,6 @@ const FRAME: usize = 960;
 const FRAME_MICROS: u64 = 20_000;
 const BITRATE: i32 = 128_000;
 
-/// How far behind the timeline we mix
-const MIX_DELAY: Duration = Duration::from_millis(250);
-
 const DUCK_GAIN: f32 = 0.3;
 const DUCK_ATTACK: Duration = Duration::from_millis(50);
 const DUCK_RELEASE: Duration = Duration::from_millis(500);
@@ -54,9 +51,10 @@ pub async fn run(
     track: moq_net::track::Producer,
     mut music: mpsc::Receiver<MusicPacket>,
     mut voice: Option<broadcast::Receiver<VoiceFrame>>,
+    delays: timeline::Delays,
 ) -> eyre::Result<()> {
     let taf = writer::opus_taf(2)?;
-    let mut writer = writer::FrameWriter::new(track);
+    let mut writer = writer::FrameWriter::new(track, delays.publish);
     let mut encoder = opus::Encoder::new(RATE, opus::Channels::Stereo, opus::Application::Audio)?;
     encoder.set_bitrate(opus::Bitrate::Bits(BITRATE))?;
     let mut packet = vec![0u8; 4000];
@@ -72,7 +70,7 @@ pub async fn run(
     let mut out = vec![0f32; FRAME * 2];
     let mut active = false;
 
-    let delay = MIX_DELAY.as_micros() as u64;
+    let delay = delays.mix.as_micros() as u64;
     let mut slot = slot_before(timeline::now_micros()?.saturating_sub(delay));
 
     loop {

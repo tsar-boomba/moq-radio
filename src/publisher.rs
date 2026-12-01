@@ -70,6 +70,12 @@ impl Publisher {
         tracing::info!("Starting publisher task");
         let broadcast = self.origin.publish(RADIO_BROADCAST, Route::default())?;
         #[cfg(feature = "voice")]
+        let voice_latency = self.voice.is_some().then_some(crate::voice::LATENCY);
+        #[cfg(not(feature = "voice"))]
+        let voice_latency = None;
+        let delays = timeline::Delays::new(voice_latency);
+        tracing::info!("{delays:?}");
+        #[cfg(feature = "voice")]
         let (voice, voice_fut) = match &self.voice {
             Some(config) => {
                 let track = broadcast.create_track(
@@ -78,7 +84,7 @@ impl Publisher {
                         .with_timescale(Timescale::MICRO)
                         .with_priority(MUSIC_PRIORITY),
                 )?;
-                let (voice, fut) = crate::voice::start(config, track)?;
+                let (voice, fut) = crate::voice::start(config, track, delays.publish)?;
                 (Some(voice), futures_or_pending(Some(fut)))
             }
             None => (None, futures_or_pending(None)),
@@ -129,7 +135,7 @@ impl Publisher {
                 .with_priority(MUSIC_PRIORITY),
         )?;
         let (radio_send, radio_recv) = mpsc::channel(64);
-        let radio_fut = mix::run(radio_track, radio_recv, voice_frames);
+        let radio_fut = mix::run(radio_track, radio_recv, voice_frames, delays);
 
         let (packet_sender, mut packet_recv) = mpsc::channel(16);
         let (new_song_send, mut new_song_recv) = broadcast::channel(1);
@@ -140,7 +146,7 @@ impl Publisher {
         let demux_fut = demux_task(self.songs.clone(), packet_sender);
 
         let pub_fut = async move {
-            let mut writer = FrameWriter::new(music_track);
+            let mut writer = FrameWriter::new(music_track, delays.publish);
             // advanced by packet duration so sleep overshoot doesn't add up
             let mut next_due = Instant::now();
             // wall clock version of `next_due`, frames are stamped with it for jitter measuring
