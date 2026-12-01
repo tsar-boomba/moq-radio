@@ -38,6 +38,9 @@ pub struct Metadata {
     audio_codec_params: AudioCodecParameters,
     #[serde(skip)]
     time_base: TimeBase,
+    /// e.g. mp4, ogg
+    #[serde(skip)]
+    container: Option<&'static str>,
     duration_micros: u64,
     /// Only set for the playing song so the library doesn't hold every cover
     #[serde(skip)]
@@ -101,6 +104,10 @@ impl Demuxer {
         }
 
         meta.audio_codec_params = audio_codec_params;
+        meta.container = Some(match self.format_reader.format_info().short_name {
+            "isomp4" => "mp4",
+            name => name,
+        });
         meta.time_base = track.time_base.context("missing time base")?;
         meta.duration_micros = duration_micros(
             &meta.time_base,
@@ -179,6 +186,10 @@ fn cover_from_visual(visual: &Visual) -> Option<Cover> {
 impl Metadata {
     pub fn cover(&self) -> Option<&Arc<Cover>> {
         self.cover.as_ref()
+    }
+
+    pub fn container(&self) -> Option<&'static str> {
+        self.container
     }
 }
 

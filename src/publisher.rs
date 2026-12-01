@@ -14,6 +14,7 @@ use crate::{
     demuxer::{Demuxer, Metadata, Packet},
     latest, listeners, mix,
     songs::SongProvider,
+    stats::{self, StatsTrack, TrackStats},
     taf, timeline,
     writer::FrameWriter,
 };
@@ -84,7 +85,12 @@ impl Publisher {
                         .with_timescale(Timescale::MICRO)
                         .with_priority(MUSIC_PRIORITY),
                 )?;
-                let (voice, fut) = crate::voice::start(config, track, delays.publish)?;
+                let (voice, fut) = crate::voice::start(
+                    config,
+                    track,
+                    StatsTrack::create(&broadcast, crate::voice::TRACK)?,
+                    delays.publish,
+                )?;
                 (Some(voice), futures_or_pending(Some(fut)))
             }
             None => (None, futures_or_pending(None)),
@@ -135,7 +141,14 @@ impl Publisher {
                 .with_priority(MUSIC_PRIORITY),
         )?;
         let (radio_send, radio_recv) = mpsc::channel(64);
-        let radio_fut = mix::run(radio_track, radio_recv, voice_frames, delays);
+        let radio_fut = mix::run(
+            radio_track,
+            StatsTrack::create(&broadcast, mix::TRACK)?,
+            radio_recv,
+            voice_frames,
+            delays,
+        );
+        let mut music_stats = StatsTrack::create(&broadcast, "music")?;
 
         let (packet_sender, mut packet_recv) = mpsc::channel(16);
         let (new_song_send, mut new_song_recv) = broadcast::channel(1);
@@ -166,6 +179,21 @@ impl Publisher {
 
                 // songs keep playing on schedule while idle, the writer just drops them
                 writer.write(&taf::encode(packet.params())?, &packet.data, due_micros)?;
+                music_stats.update(|| {
+                    let params = packet.params();
+                    TrackStats {
+                        codec: stats::codec_name(params),
+                        container: packet.metadata().container(),
+                        sample_rate: params.sample_rate.unwrap_or_default(),
+                        channels: params.channels.as_ref().map_or(0, |c| c.count()),
+                        bits_per_sample: params.bits_per_sample,
+                        bitrate: writer.bitrate(),
+                        frame_ms: writer.frame_ms(),
+                        group_ms: timeline::GROUP_MICROS / 1000,
+                        publish_delay_ms: delays.publish.as_millis() as u64,
+                        ..Default::default()
+                    }
+                })?;
                 if radio_send.try_send((packet.clone(), due_micros)).is_err() {
                     tracing::debug!("radio mix behind, dropping a music packet");
                 }

@@ -1,7 +1,10 @@
 //! Writes audio frames to a track in timeline-aligned groups, each starting with a TAF header.
 //! Every track goes out the same delay after its timestamps, so listeners can switch between them
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use moq_net::{
     Timestamp,
@@ -29,7 +32,12 @@ pub struct FrameWriter {
     send: mpsc::UnboundedSender<Queued>,
     last_demand: Instant,
     idle: bool,
+    /// Timestamp and size of recent frames, for the bitrate
+    recent: VecDeque<(u64, usize)>,
 }
+
+/// How much history the bitrate covers
+const BITRATE_WINDOW_MICROS: u64 = 5_000_000;
 
 enum Queued {
     Frame {
@@ -61,6 +69,47 @@ impl FrameWriter {
             send,
             last_demand: Instant::now(),
             idle: false,
+            recent: VecDeque::new(),
+        }
+    }
+
+    /// Bits per second over the last few seconds
+    pub fn bitrate(&self) -> u64 {
+        let (Some(first), Some(last)) = (self.recent.front(), self.recent.back()) else {
+            return 0;
+        };
+        let span = last.0.saturating_sub(first.0);
+        if span == 0 {
+            return 0;
+        }
+        // the last frame's duration isn't known, so leave it out
+        let bytes: usize = self.recent.iter().rev().skip(1).map(|(_, b)| b).sum();
+        bytes as u64 * 8 * 1_000_000 / span
+    }
+
+    /// Average frame length
+    pub fn frame_ms(&self) -> f64 {
+        let (Some(first), Some(last)) = (self.recent.front(), self.recent.back()) else {
+            return 0.0;
+        };
+        let frames = self.recent.len().saturating_sub(1).max(1);
+        last.0.saturating_sub(first.0) as f64 / frames as f64 / 1000.0
+    }
+
+    fn record(&mut self, timestamp_micros: u64, bytes: usize) {
+        // a jump (resync, new song after a stall) starts over
+        if self.recent.back().is_some_and(|(last, _)| {
+            timestamp_micros < *last || timestamp_micros - last > 1_000_000
+        }) {
+            self.recent.clear();
+        }
+        self.recent.push_back((timestamp_micros, bytes));
+        while self
+            .recent
+            .front()
+            .is_some_and(|(ts, _)| ts + BITRATE_WINDOW_MICROS < timestamp_micros)
+        {
+            self.recent.pop_front();
         }
     }
 
@@ -72,6 +121,7 @@ impl FrameWriter {
         data: &[u8],
         timestamp_micros: u64,
     ) -> eyre::Result<()> {
+        self.record(timestamp_micros, data.len());
         if !self.wanted()? {
             return Ok(());
         }

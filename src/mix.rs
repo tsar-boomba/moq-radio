@@ -10,6 +10,7 @@ use crate::{
     decoder::Decoder,
     demuxer::Packet,
     resample::{Frame, Resampler, stereo},
+    stats::{StatsTrack, TrackStats},
     taf::{self, EncodedTaf},
     timeline, writer,
 };
@@ -49,6 +50,7 @@ pub struct VoiceFrame {
 
 pub async fn run(
     track: moq_net::track::Producer,
+    mut stats: StatsTrack,
     mut music: mpsc::Receiver<MusicPacket>,
     mut voice: Option<broadcast::Receiver<VoiceFrame>>,
     delays: timeline::Delays,
@@ -132,6 +134,18 @@ pub async fn run(
 
                 let len = encoder.encode_float(&out, &mut packet)?;
                 writer.write(&taf, &packet[..len], slot)?;
+                stats.update(|| TrackStats {
+                    codec: "opus",
+                    sample_rate: RATE,
+                    channels: 2,
+                    bitrate: writer.bitrate(),
+                    target_bitrate: Some(BITRATE as u64),
+                    frame_ms: writer.frame_ms(),
+                    group_ms: timeline::GROUP_MICROS / 1000,
+                    publish_delay_ms: delays.publish.as_millis() as u64,
+                    mix_delay_ms: Some(delays.mix.as_millis() as u64),
+                    ..Default::default()
+                })?;
                 slot += FRAME_MICROS;
             }
         }

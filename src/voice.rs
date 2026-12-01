@@ -21,7 +21,12 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{mix::VoiceFrame, publisher::VoiceConfig, timeline, writer};
+use crate::{
+    mix::VoiceFrame,
+    publisher::VoiceConfig,
+    stats::{StatsTrack, TrackStats},
+    timeline, writer,
+};
 
 pub const TRACK: &str = "voice";
 
@@ -74,6 +79,7 @@ pub struct Voice {
 pub fn start(
     config: &VoiceConfig,
     track: moq_net::track::Producer,
+    stats: StatsTrack,
     publish_delay: Duration,
 ) -> eyre::Result<(Voice, impl Future<Output = eyre::Result<()>> + use<>)> {
     let mic = Mic::open(config.device.as_deref())?;
@@ -83,12 +89,16 @@ pub fn start(
         frames: frames.clone(),
         live,
     };
-    Ok((voice, run(mic, track, publish_delay, frames, live_send)))
+    Ok((
+        voice,
+        run(mic, track, stats, publish_delay, frames, live_send),
+    ))
 }
 
 async fn run(
     mic: Mic,
     track: moq_net::track::Producer,
+    mut stats: StatsTrack,
     publish_delay: Duration,
     frames: broadcast::Sender<VoiceFrame>,
     live: watch::Sender<bool>,
@@ -139,6 +149,18 @@ async fn run(
 
         let len = encoder.encode_float(&held_samples, &mut packet)?;
         writer.write(&taf, &packet[..len], held_ts)?;
+        stats.update(|| TrackStats {
+            codec: "opus",
+            sample_rate: RATE,
+            channels: 1,
+            bitrate: writer.bitrate(),
+            target_bitrate: Some(BITRATE as u64),
+            frame_ms: writer.frame_ms(),
+            group_ms: timeline::GROUP_MICROS / 1000,
+            publish_delay_ms: publish_delay.as_millis() as u64,
+            gain_db: Some((agc.gain_db * 10.0).round() / 10.0),
+            ..Default::default()
+        })?;
         frames
             .send(VoiceFrame {
                 timestamp_micros: held_ts,

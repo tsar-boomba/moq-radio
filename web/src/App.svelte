@@ -15,6 +15,7 @@
     const cover = reactive(radio.cover);
     const station = reactive(radio.station);
     const track = reactive(radio.track);
+    const trackStats = reactive(radio.trackStats);
 
     let volume = $state(1);
     $effect(() => {
@@ -38,6 +39,10 @@
     function toggle() {
         if (status.current === 'stopped') radio.start().catch((err) => console.error(err));
         else radio.stop();
+    }
+
+    function kbps(bits: number): string {
+        return `${Math.round(bits / 1000)} kbps`;
     }
 
     function ms(value: number): string {
@@ -125,6 +130,32 @@
                     ? `${codec.current.codec}, ${codec.current.sampleRate} Hz, ${codec.current.channels === 1 ? 'mono' : 'stereo'}`
                     : '-'}
             </dd>
+            {#if trackStats.current}
+                {@const t = trackStats.current}
+                <dt>Format</dt>
+                <dd>
+                    {t.codec}{t.container ? ` in ${t.container}` : ''}, {t.sample_rate} Hz,
+                    {t.channels === 1 ? 'mono' : 'stereo'}{t.bits_per_sample
+                        ? `, ${t.bits_per_sample}-bit`
+                        : ''}
+                </dd>
+                <dt>Bitrate</dt>
+                <dd>
+                    {kbps(t.bitrate)}{t.target_bitrate ? ` (target ${kbps(t.target_bitrate)})` : ''}
+                </dd>
+                <dt>Frames / groups</dt>
+                <dd>{t.frame_ms.toFixed(1)} ms / {t.group_ms} ms</dd>
+                <dt>Publish delay</dt>
+                <dd>
+                    {t.publish_delay_ms} ms{t.mix_delay_ms !== null
+                        ? ` (mixing ${t.mix_delay_ms} ms behind)`
+                        : ''}
+                </dd>
+                {#if t.gain_db !== null}
+                    <dt>Voice gain</dt>
+                    <dd>+{t.gain_db} dB</dd>
+                {/if}
+            {/if}
             <dt>Buffered</dt>
             <dd>{stats.current.buffered.toFixed(2)} s</dd>
             <dt>Underruns</dt>

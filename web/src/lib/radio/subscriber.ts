@@ -46,6 +46,24 @@ export interface StationStats {
     live: boolean;
 }
 
+/** Mirrors `TrackStats` in src/stats.rs, from the `<track>.stats` track */
+export interface TrackStats {
+    codec: string;
+    /** Of the song file, music only */
+    container: string | null;
+    sample_rate: number;
+    channels: number;
+    bits_per_sample: number | null;
+    /** Bits per second over the last few seconds */
+    bitrate: number;
+    target_bitrate: number | null;
+    frame_ms: number;
+    group_ms: number;
+    publish_delay_ms: number;
+    mix_delay_ms: number | null;
+    gain_db: number | null;
+}
+
 /** Audio tracks a listener can pick between */
 export type AudioTrack = 'music' | 'radio' | 'voice';
 
@@ -123,6 +141,7 @@ export class Radio {
     readonly #latestCoverSig = new Signals.Signal<Cover | undefined>(undefined);
     readonly #stationSig = new Signals.Signal<StationStats | undefined>(undefined);
     readonly #trackSig: Signals.Signal<AudioTrack>;
+    readonly #trackStatsSig = new Signals.Signal<TrackStats | undefined>(undefined);
 
     readonly status: Signals.Getter<Status> = this.#statusSig;
     readonly metadata: Signals.Getter<Metadata | undefined> = this.#metadataSig;
@@ -130,6 +149,8 @@ export class Radio {
     readonly stats: Signals.Getter<Stats> = this.#statsSig;
     readonly station: Signals.Getter<StationStats | undefined> = this.#stationSig;
     readonly track: Signals.Getter<AudioTrack>;
+    /** Of the audio track playing */
+    readonly trackStats: Signals.Getter<TrackStats | undefined> = this.#trackStatsSig;
     /** Only set once the cover matches the current song */
     readonly cover: Signals.Getter<Cover | undefined> = new Signals.Derived(
         [this.#metadataSig, this.#latestCoverSig],
@@ -155,6 +176,7 @@ export class Radio {
     #pending?: AudioRun & { timer: ReturnType<typeof setTimeout> };
     #nextSource = 0;
     #codecs = new Map<number, Taf>();
+    #trackStats = new Map<number, TrackStats>();
 
     constructor(props: RadioProps) {
         this.#props = props;
@@ -215,6 +237,8 @@ export class Radio {
         this.#audio = undefined;
         this.#cancelPending();
         this.#codecs.clear();
+        this.#trackStats.clear();
+        this.#trackStatsSig.set(undefined);
         this.#unwatch?.();
         this.#unwatchConnection?.();
         this.#request?.close();
@@ -342,6 +366,8 @@ export class Radio {
         this.#decoder?.reset(this.#epoch);
         this.#codecSig.set(undefined);
         this.#codecs.clear();
+        this.#trackStats.clear();
+        this.#trackStatsSig.set(undefined);
         this.#audio = this.#subscribeAudio(broadcast, session, true);
     }
 
@@ -383,7 +409,9 @@ export class Radio {
         this.#pending = undefined;
         this.#jitter.reset();
         this.#codecSig.set(this.#codecs.get(source));
+        this.#trackStatsSig.set(this.#trackStats.get(source));
         for (const old of this.#codecs.keys()) if (old < source) this.#codecs.delete(old);
+        for (const old of this.#trackStats.keys()) if (old < source) this.#trackStats.delete(old);
     }
 
     /**
@@ -406,6 +434,15 @@ export class Radio {
                 this.#decoder?.closeSource(source);
             },
             { once: true },
+        );
+        void followLatest(
+            broadcast.track(`${name}.stats`),
+            { priority: STATION_PRIORITY, signal: controller.signal },
+            ([json]) => {
+                const stats = JSON.parse(new TextDecoder().decode(json)) as TrackStats;
+                this.#trackStats.set(source, stats);
+                if (source === this.#audio?.source) this.#trackStatsSig.set(stats);
+            },
         );
         this.#runAudio(sub, controller.signal, source, liveEdge).catch((err) => {
             if (!controller.signal.aborted) console.error(`${name} track failed`, err);

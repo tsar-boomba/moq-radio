@@ -5,6 +5,7 @@ export {
     type RadioProps,
     type SongTags,
     type StationStats,
+    type TrackStats,
     type Stats,
     type Status,
 } from './subscriber';

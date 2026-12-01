@@ -9,6 +9,7 @@ pub mod output;
 pub mod publisher;
 pub mod resample;
 pub mod songs;
+pub mod stats;
 #[cfg(feature = "subscriber")]
 pub mod subscriber;
 pub mod taf;
