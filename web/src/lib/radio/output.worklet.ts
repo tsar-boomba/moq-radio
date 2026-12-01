@@ -70,7 +70,7 @@ const STATS_INTERVAL_S = 0.25;
 const CAPACITY = 1 << 18;
 const MASK = CAPACITY - 1;
 
-const HALF = 16;
+const HALF = 32;
 const TAPS = 2 * HALF;
 const PHASES = 256;
 
@@ -203,7 +203,7 @@ class Source {
 
         if (source !== this.#tableRate) {
             // lower cutoff when downsampling to avoid aliasing
-            this.#table = kernel(Math.min(1, sampleRate / source));
+            this.#table = kernel(0.97 * Math.min(1, sampleRate / source));
             this.#tableRate = source;
         }
         const table = this.#table;
