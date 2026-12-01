@@ -1,12 +1,19 @@
-//! Writes audio frames to a track in timeline-aligned groups, each starting with a TAF header
+//! Writes audio frames to a track in timeline-aligned groups, each starting with a TAF header.
+//! Every track goes out the same delay after its timestamps, so listeners can switch between them
 
 use std::time::{Duration, Instant};
 
-use moq_net::{Timestamp, bytes::BytesMut, group, track};
+use moq_net::{
+    Timestamp,
+    bytes::{Bytes, BytesMut},
+    group, track,
+};
 use symphonia::core::{
     audio::Channels,
     codecs::audio::{AudioCodecParameters, well_known::CODEC_ID_OPUS},
 };
+
+use tokio::sync::mpsc;
 
 use crate::{
     taf::{self, EncodedTaf},
@@ -18,27 +25,47 @@ const IDLE_AFTER: Duration = Duration::from_secs(30);
 
 pub struct FrameWriter {
     track: track::Producer,
-    group: Option<group::Producer>,
-    /// Timeline slot of the open group
-    group_slot: u64,
-    taf: EncodedTaf,
+    /// To the task that writes frames once they're due
+    send: mpsc::UnboundedSender<Queued>,
     last_demand: Instant,
     idle: bool,
 }
 
+enum Queued {
+    Frame {
+        taf: EncodedTaf,
+        data: Bytes,
+        timestamp_micros: u64,
+    },
+    /// So writing resumes with a new group (and TAF)
+    FinishGroup,
+}
+
 impl FrameWriter {
     pub fn new(track: track::Producer) -> Self {
-        Self {
-            track,
+        let (send, recv) = mpsc::unbounded_channel();
+        let name = track.name().to_owned();
+        let groups = GroupWriter {
+            track: track.clone(),
             group: None,
             group_slot: 0,
             taf: EncodedTaf::default(),
+        };
+        tokio::spawn(async move {
+            if let Err(err) = groups.run(recv).await {
+                tracing::error!("writing {name} failed: {err:?}");
+            }
+        });
+        Self {
+            track,
+            send,
             last_demand: Instant::now(),
             idle: false,
         }
     }
 
-    /// Drops frames while nobody's been subscribed for a while
+    /// Goes out [`timeline::PUBLISH_DELAY`] after `timestamp_micros`. Drops frames while nobody's
+    /// been subscribed for a while
     pub fn write(
         &mut self,
         taf: &EncodedTaf,
@@ -48,7 +75,72 @@ impl FrameWriter {
         if !self.wanted()? {
             return Ok(());
         }
+        self.queue(Queued::Frame {
+            taf: taf.clone(),
+            data: Bytes::copy_from_slice(data),
+            timestamp_micros,
+        })
+    }
 
+    /// False once nobody's been subscribed for a while
+    pub fn wanted(&mut self) -> eyre::Result<bool> {
+        let now = Instant::now();
+        if self.track.subscription().is_some() {
+            self.last_demand = now;
+        }
+        let idle = now.duration_since(self.last_demand) >= IDLE_AFTER;
+        if idle != self.idle {
+            self.idle = idle;
+            let name = self.track.name();
+            if idle {
+                tracing::info!("no subscribers to {name} for {IDLE_AFTER:?}, pausing writes");
+                self.queue(Queued::FinishGroup)?;
+            } else {
+                tracing::info!("subscriber joined {name}, resuming writes");
+            }
+        }
+        Ok(!idle)
+    }
+
+    fn queue(&self, queued: Queued) -> eyre::Result<()> {
+        self.send
+            .send(queued)
+            .map_err(|_| eyre::eyre!("{} writer task ended", self.track.name()))
+    }
+}
+
+struct GroupWriter {
+    track: track::Producer,
+    group: Option<group::Producer>,
+    /// Timeline slot of the open group
+    group_slot: u64,
+    taf: EncodedTaf,
+}
+
+impl GroupWriter {
+    async fn run(mut self, mut recv: mpsc::UnboundedReceiver<Queued>) -> eyre::Result<()> {
+        let delay = timeline::PUBLISH_DELAY.as_micros() as u64;
+        while let Some(queued) = recv.recv().await {
+            match queued {
+                Queued::Frame {
+                    taf,
+                    data,
+                    timestamp_micros,
+                } => {
+                    let due = timestamp_micros + delay;
+                    let now = timeline::now_micros()?;
+                    if due > now {
+                        tokio::time::sleep(Duration::from_micros(due - now)).await;
+                    }
+                    self.write(&taf, &data, timestamp_micros)?;
+                }
+                Queued::FinishGroup => self.finish_group()?,
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, taf: &EncodedTaf, data: &[u8], timestamp_micros: u64) -> eyre::Result<()> {
         let slot = timeline::group_slot(timestamp_micros);
         if self.group.is_some() && (&self.taf != taf || self.group_slot != slot) {
             self.finish_group()?;
@@ -66,27 +158,6 @@ impl FrameWriter {
         let group = self.group.as_mut().unwrap();
         group.write_frame(Timestamp::from_micros(timestamp_micros)?, frame.freeze())?;
         Ok(())
-    }
-
-    /// False once nobody's been subscribed for a while
-    pub fn wanted(&mut self) -> eyre::Result<bool> {
-        let now = Instant::now();
-        if self.track.subscription().is_some() {
-            self.last_demand = now;
-        }
-        let idle = now.duration_since(self.last_demand) >= IDLE_AFTER;
-        if idle != self.idle {
-            self.idle = idle;
-            let name = self.track.name();
-            if idle {
-                tracing::info!("no subscribers to {name} for {IDLE_AFTER:?}, pausing writes");
-                // so we resume with a new group (and TAF)
-                self.finish_group()?;
-            } else {
-                tracing::info!("subscriber joined {name}, resuming writes");
-            }
-        }
-        Ok(!idle)
     }
 
     fn finish_group(&mut self) -> eyre::Result<()> {

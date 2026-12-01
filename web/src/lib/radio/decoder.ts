@@ -8,12 +8,12 @@ export class Decoder {
     readonly #worker: Worker;
 
     /** `output` must be ready */
-    constructor(output: AudioOutput, onCodec: (taf: Taf) => void) {
+    constructor(output: AudioOutput, onCodec: (source: number, taf: Taf) => void) {
         this.#worker = new Worker(new URL('./decode.worker.ts', import.meta.url), {
             type: 'module',
         });
         this.#worker.addEventListener('message', (e: MessageEvent<FromDecoder>) => {
-            if (e.data.type === 'codec') onCodec(e.data.taf);
+            if (e.data.type === 'codec') onCodec(e.data.source, e.data.taf);
         });
         this.#worker.addEventListener('error', (e) => console.error('decoder worker failed', e));
 
@@ -22,10 +22,15 @@ export class Decoder {
         this.#post({ type: 'init', port: channel.port2 }, [channel.port2]);
     }
 
-    decode(payload: Uint8Array, timestamp: number, first: boolean) {
+    decode(source: number, payload: Uint8Array, timestamp: number, first: boolean) {
         // copy, payloads are shared and this gets transferred
         const data = payload.slice();
-        this.#post({ type: 'frame', data, timestamp, first }, [data.buffer]);
+        this.#post({ type: 'frame', source, data, timestamp, first }, [data.buffer]);
+    }
+
+    /** Done with a source */
+    closeSource(source: number) {
+        this.#post({ type: 'close', source });
     }
 
     reset(epoch: number) {

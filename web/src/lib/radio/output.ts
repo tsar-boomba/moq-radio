@@ -1,6 +1,6 @@
 // Sets up the output worklet (see output.worklet.ts), audio comes straight from the decoder worker
 
-import type { ToWorklet, WorkletStats } from './output.worklet';
+import type { FromWorklet, ToWorklet } from './output.worklet';
 // oxlint-disable-next-line import/default -- a Vite import: the bundled worklet's URL, not the module
 import workletUrl from './output.worklet.ts?worker&url';
 
@@ -20,6 +20,10 @@ export class AudioOutput {
     underruns = 0;
     dropped = 0;
     rate = 1;
+    /** Last stats from the worklet, for debugging */
+    last?: FromWorklet;
+    /** Called when the worklet starts playing a source */
+    onSwitched?: (source: number) => void;
 
     constructor(ctx: AudioContext) {
         this.ctx = ctx;
@@ -33,11 +37,17 @@ export class AudioOutput {
                 numberOfInputs: 0,
                 outputChannelCount: [2],
             });
-            node.port.addEventListener('message', (e: MessageEvent<WorkletStats>) => {
-                this.buffered = e.data.buffered;
-                this.underruns = e.data.underruns;
-                this.dropped = e.data.dropped;
-                this.rate = e.data.rate;
+            node.port.addEventListener('message', (e: MessageEvent<FromWorklet>) => {
+                const msg = e.data;
+                if (msg.type === 'switched') {
+                    this.onSwitched?.(msg.source);
+                    return;
+                }
+                this.last = msg;
+                this.buffered = msg.buffered;
+                this.underruns = msg.underruns;
+                this.dropped = msg.dropped;
+                this.rate = msg.rate;
             });
             node.port.start();
             node.connect(this.#gain);

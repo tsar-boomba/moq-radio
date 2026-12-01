@@ -94,6 +94,21 @@ const METADATA_PRIORITY = 1;
 const COVER_PRIORITY = 0;
 const STATION_PRIORITY = 0;
 
+/**
+ * Frames older than this (by this device's clock) are skipped. After a track's been idle the
+ * relay can still hand out what it cached back then
+ */
+const STALE_US = 5_000_000;
+
+/** Falls back to a hard switch if the new track can't be faded to by then */
+const SWITCH_TIMEOUT_MS = 3_000;
+
+/** A running audio track subscription, `source` tags its audio */
+interface AudioRun {
+    controller: AbortController;
+    source: number;
+}
+
 const STATS_INTERVAL_MS = 250;
 
 /** UI-agnostic player, state is exposed as signals (see bridge.svelte.ts) */
@@ -134,8 +149,12 @@ export class Radio {
     #unwatch?: () => void;
     #unwatchConnection?: () => void;
     #session?: AbortController;
-    /** Just the audio track, so it can be switched without the rest */
-    #audio?: AbortController;
+    /** The audio track playing, separate so it can be switched without the rest */
+    #audio?: AudioRun;
+    /** The track being switched to */
+    #pending?: AudioRun & { timer: ReturnType<typeof setTimeout> };
+    #nextSource = 0;
+    #codecs = new Map<number, Taf>();
 
     constructor(props: RadioProps) {
         this.#props = props;
@@ -143,11 +162,15 @@ export class Radio {
         this.track = this.#trackSig;
     }
 
-    /** Switches the audio track, restarting playback if playing */
+    /** Crossfades to `track` if playing */
     selectTrack(track: AudioTrack) {
         if (track === this.#trackSig.peek()) return;
         this.#trackSig.set(track);
-        if (this.#current && this.#session) this.#startAudio(this.#current, this.#session.signal);
+        const broadcast = this.#current;
+        const session = this.#session?.signal;
+        if (!broadcast || !session) return;
+        if (this.#output?.buffered) this.#switchAudio(broadcast, session);
+        else this.#startAudio(broadcast, session);
     }
 
     /** Must be called from a user gesture */
@@ -166,7 +189,11 @@ export class Radio {
             throw err;
         }
         if (this.#ctx !== ctx) return; // stopped while starting
-        this.#decoder = new Decoder(this.#output, (taf) => this.#codecSig.set(taf));
+        this.#decoder = new Decoder(this.#output, (source, taf) => {
+            this.#codecs.set(source, taf);
+            if (source === this.#audio?.source) this.#codecSig.set(taf);
+        });
+        this.#output.onSwitched = (source) => this.#switched(source);
         this.#statsTimer = setInterval(() => this.#updateStats(), STATS_INTERVAL_MS);
 
         const origin = new Origin.Producer();
@@ -186,6 +213,8 @@ export class Radio {
         clearInterval(this.#statsTimer);
         this.#session?.abort();
         this.#audio = undefined;
+        this.#cancelPending();
+        this.#codecs.clear();
         this.#unwatch?.();
         this.#unwatchConnection?.();
         this.#request?.close();
@@ -250,6 +279,7 @@ export class Radio {
         if (broadcast === this.#current) return;
         this.#current = broadcast;
 
+        this.#cancelPending();
         this.#session?.abort();
         this.#session = undefined;
         this.#epoch++;
@@ -304,31 +334,88 @@ export class Radio {
 
     /** (Re)starts the selected audio track from scratch */
     #startAudio(broadcast: Broadcast.Consumer, session: AbortSignal) {
-        this.#audio?.abort();
+        this.#cancelPending();
+        this.#audio?.controller.abort();
         this.#epoch++;
         this.#output?.reset(this.#epoch);
         this.#jitter.reset();
         this.#decoder?.reset(this.#epoch);
         this.#codecSig.set(undefined);
-
-        const audio = new AbortController();
-        this.#audio = audio;
-        session.addEventListener('abort', () => audio.abort(), { once: true });
-
-        const name = this.#trackSig.peek();
-        // max age 0 so we join at the live edge, raised after the first group
-        const sub = broadcast
-            .track(name)
-            .subscribe({ maxAge: Time.Milli(0), priority: MUSIC_PRIORITY });
-        audio.signal.addEventListener('abort', () => sub.close(), { once: true });
-        this.#runAudio(sub, audio.signal).catch((err) => {
-            if (!audio.signal.aborted) console.error(`${name} track failed`, err);
-        });
+        this.#codecs.clear();
+        this.#audio = this.#subscribeAudio(broadcast, session, true);
     }
 
-    async #runAudio(sub: Track.Subscriber, signal: AbortSignal) {
+    /** Plays the selected track alongside the current one until the output fades over to it */
+    #switchAudio(broadcast: Broadcast.Consumer, session: AbortSignal) {
+        this.#cancelPending();
+        const run = this.#subscribeAudio(broadcast, session, false);
+        const timer = setTimeout(() => {
+            if (this.#pending?.source !== run.source) return;
+            const stats = this.#output?.last;
+            if (stats?.type === 'stats') {
+                const ms = (us?: number) =>
+                    us === undefined ? '-' : Math.round(us / 1000) % 100_000;
+                console.warn(
+                    `track switch timed out, restarting. playhead ${ms(stats.playhead)}, ` +
+                        `buffered ${stats.buffered.toFixed(2)}s, new source ${stats.next?.source ?? 'none'} ` +
+                        `has ${ms(stats.next?.first)} to ${ms(stats.next?.last)} (ms, mod 100s)`,
+                );
+            } else console.warn('track switch timed out, restarting');
+            this.#startAudio(broadcast, session);
+        }, SWITCH_TIMEOUT_MS);
+        this.#pending = { ...run, timer };
+    }
+
+    #cancelPending() {
+        if (!this.#pending) return;
+        clearTimeout(this.#pending.timer);
+        this.#pending.controller.abort();
+        this.#pending = undefined;
+    }
+
+    /** The output is playing `source` now */
+    #switched(source: number) {
+        const pending = this.#pending;
+        if (pending?.source !== source) return;
+        clearTimeout(pending.timer);
+        this.#audio?.controller.abort();
+        this.#audio = pending;
+        this.#pending = undefined;
+        this.#jitter.reset();
+        this.#codecSig.set(this.#codecs.get(source));
+        for (const old of this.#codecs.keys()) if (old < source) this.#codecs.delete(old);
+    }
+
+    /**
+     * At the live edge for a fresh start, otherwise with enough backlog to reach the playhead
+     */
+    #subscribeAudio(broadcast: Broadcast.Consumer, session: AbortSignal, liveEdge: boolean) {
+        const controller = new AbortController();
+        session.addEventListener('abort', () => controller.abort(), { once: true });
+        const source = ++this.#nextSource;
+        const name = this.#trackSig.peek();
+        const sub = broadcast.track(name).subscribe({
+            // max age 0 so we join at the live edge, raised after the first group
+            maxAge: liveEdge ? Time.Milli(0) : MUSIC_MAX_AGE,
+            priority: MUSIC_PRIORITY,
+        });
+        controller.signal.addEventListener(
+            'abort',
+            () => {
+                sub.close();
+                this.#decoder?.closeSource(source);
+            },
+            { once: true },
+        );
+        this.#runAudio(sub, controller.signal, source, liveEdge).catch((err) => {
+            if (!controller.signal.aborted) console.error(`${name} track failed`, err);
+        });
+        return { controller, source };
+    }
+
+    async #runAudio(sub: Track.Subscriber, signal: AbortSignal, source: number, liveEdge: boolean) {
         const decoder = this.#decoder!;
-        let joined = false;
+        let joined = !liveEdge;
         for (;;) {
             const group = await sub.recvGroup();
             if (!group || signal.aborted) return;
@@ -345,8 +432,11 @@ export class Radio {
                 for (let position = 0; ; position++) {
                     const frame = await group.readFrame();
                     if (!frame || signal.aborted) break;
-                    this.#jitter.record(frame.timestamp.asMicros(), position);
-                    decoder.decode(frame.payload, frame.timestamp.asMicros(), position === 0);
+                    const ts = frame.timestamp.asMicros();
+                    const now = (performance.timeOrigin + performance.now()) * 1000;
+                    if (ts < now - STALE_US) continue;
+                    if (source === this.#audio?.source) this.#jitter.record(ts, position);
+                    decoder.decode(source, frame.payload, ts, position === 0);
                 }
             } catch (err) {
                 // dropped group (too old or evicted), just skip it
