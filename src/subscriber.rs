@@ -4,7 +4,9 @@ use eyre::{eyre};
 use moq_net::track::{Position, Subscription};
 use symphonia::core::packet::PacketRef;
 
-use crate::{RADIO_BROADCAST, decoder::Decoder, demuxer::Metadata, output::CpalOut, taf};
+use crate::{
+    RADIO_BROADCAST, decoder::Decoder, demuxer::Metadata, listeners, output::CpalOut, taf,
+};
 
 pub struct Subscriber {
     origin: moq_net::origin::Consumer,
@@ -21,7 +23,7 @@ impl Subscriber {
         let Subscriptions {
             mut music_sub,
             mut meta_sub,
-            initial_meta,
+            listeners_track,
         } = subscribe_music(&self.origin).await?;
         let mut decoder = None::<Decoder>;
         let mut decoder_taf = Vec::<u8>::new();
@@ -30,8 +32,6 @@ impl Subscriber {
         tracing::debug!("subscriber subscribed");
 
         let meta_fut = async move {
-            tracing::debug!("inital meta: {initial_meta:#?}");
-
             loop {
                 while let Some(mut group) = meta_sub.recv_group().await? {
                     tracing::debug!("recv meta group");
@@ -154,6 +154,10 @@ impl Subscriber {
                 tracing::error!("meta task ended: {meta_res:?}");
                 meta_res
             }
+            heartbeat_res = listeners::heartbeat(listeners_track) => {
+                tracing::error!("listener heartbeat ended: {heartbeat_res:?}");
+                heartbeat_res
+            }
         }
     }
 }
@@ -169,7 +173,7 @@ const RETRY_MAX: Duration = Duration::from_secs(5);
 struct Subscriptions {
     music_sub: moq_net::track::Subscriber,
     meta_sub: moq_net::track::Subscriber,
-    initial_meta: Option<Metadata>,
+    listeners_track: moq_net::track::Consumer,
 }
 
 /// Subscribes to the music track, retrying while the broadcast or track isn't there yet:
@@ -188,15 +192,7 @@ async fn subscribe_music(origin: &moq_net::origin::Consumer) -> eyre::Result<Sub
                 .subscribe(Subscription::default().with_max_age(Duration::ZERO))
                 .await?;
 
-            // TODO: remove these expects? (should be pretty safe to keep tho)
-            let meta_frame = meta_track
-                .fetch_group(0, None)
-                .await?
-                .read_frame()
-                .await?
-                .expect("missing meta frame in fetch group");
-            let initial_meta =
-                serde_json::from_slice(&meta_frame.payload).expect("malformed meta frame");
+            // don't fetch, relay could give us a stale cached group
             let meta_sub = meta_track
                 .subscribe(Subscription::default().with_max_age(Duration::from_secs(5)))
                 .await?;
@@ -204,7 +200,7 @@ async fn subscribe_music(origin: &moq_net::origin::Consumer) -> eyre::Result<Sub
             Ok::<_, moq_net::Error>(Subscriptions {
                 music_sub,
                 meta_sub,
-                initial_meta,
+                listeners_track: broadcast.track(listeners::TRACK)?,
             })
         };
 

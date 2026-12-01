@@ -10,8 +10,9 @@ use moq_net::{
     origin::Route,
     track,
 };
+use serde::Serialize;
 use tokio::{
-    sync::{broadcast, mpsc},
+    sync::{broadcast, mpsc, watch},
     time::Instant,
 };
 use tracing::debug_span;
@@ -20,7 +21,7 @@ use crate::{
     RADIO_BROADCAST,
     cover::{COVER_PRIORITY, COVER_SIZES, CoverTracks},
     demuxer::{Demuxer, Metadata, Packet},
-    latest,
+    latest, listeners,
     songs::SongProvider,
     taf::{self, EncodedTaf},
 };
@@ -30,6 +31,19 @@ const MAX_BEHIND: Duration = Duration::from_millis(500);
 
 /// How long the track may go without subscribers before the publisher stops writing to it.
 const IDLE_AFTER: Duration = Duration::from_secs(30);
+
+/// Min time between stats updates
+const STATS_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Sent on the "stats" track
+#[derive(Debug, Clone, Default, Serialize)]
+struct StationStats {
+    listeners: usize,
+    peak_listeners: usize,
+    songs_played: u64,
+    /// Unix ms
+    started_at: u64,
+}
 
 pub struct Publisher {
     origin: moq_net::origin::Producer,
@@ -64,6 +78,14 @@ impl Publisher {
                 .with_timescale(Timescale::MICRO)
                 .with_priority(META_PRIORITY),
         )?;
+        let (stats_sender, stats_serve) = latest::create(
+            &broadcast,
+            "stats",
+            track::Info::default()
+                .with_timescale(Timescale::MICRO)
+                .with_priority(STATS_PRIORITY),
+        )?;
+        let listeners_track = broadcast.create_track(listeners::TRACK, track::Info::default())?;
         let (mut covers, covers_serve) = CoverTracks::create(
             &broadcast,
             COVER_SIZES,
@@ -75,6 +97,9 @@ impl Publisher {
         let (packet_sender, mut packet_recv) = mpsc::channel(16);
         let (new_song_send, mut new_song_recv) = broadcast::channel(1);
         let mut cover_song_recv = new_song_send.subscribe();
+        let mut stats_song_recv = new_song_send.subscribe();
+        let (listeners_send, mut listeners_recv) = watch::channel(0);
+        let listeners_fut = listeners::count(listeners_track, listeners_send);
         let demux_fut = demux_task(self.songs.clone(), packet_sender);
 
         let pub_fut = async move {
@@ -138,12 +163,12 @@ impl Publisher {
 
         let meta_fut = async move {
             // Until the first song starts, joiners get empty metadata.
-            meta_sender.send_replace(Some(meta_frames(&Metadata::default())?));
+            meta_sender.send_replace(Some(json_frames(&Metadata::default())?));
             loop {
                 let Some(meta) = recv_latest(&mut new_song_recv).await else {
                     return Ok::<_, eyre::Report>(());
                 };
-                meta_sender.send_replace(Some(meta_frames(&meta)?));
+                meta_sender.send_replace(Some(json_frames(&*meta)?));
             }
         };
 
@@ -153,6 +178,32 @@ impl Publisher {
                     return Ok::<_, eyre::Report>(());
                 };
                 covers.update(meta.cover().cloned()).await?;
+            }
+        };
+
+        let stats_fut = async move {
+            let mut stats = StationStats {
+                started_at: wall_micros()? / 1000,
+                ..Default::default()
+            };
+            loop {
+                stats_sender.send_replace(Some(json_frames(&stats)?));
+                tokio::time::sleep(STATS_MIN_INTERVAL).await;
+                tokio::select! {
+                    changed = listeners_recv.changed() => {
+                        if changed.is_err() {
+                            return Ok::<_, eyre::Report>(());
+                        }
+                    }
+                    meta = recv_latest(&mut stats_song_recv) => {
+                        if meta.is_none() {
+                            return Ok(());
+                        }
+                        stats.songs_played += 1;
+                    }
+                }
+                stats.listeners = *listeners_recv.borrow_and_update();
+                stats.peak_listeners = stats.peak_listeners.max(stats.listeners);
             }
         };
 
@@ -175,6 +226,15 @@ impl Publisher {
             serve_res = covers_serve => {
                 tracing::warn!("cover tracks res: {serve_res:?}");
             }
+            stats_res = stats_fut => {
+                tracing::warn!("stats task res: {stats_res:?}");
+            }
+            serve_res = stats_serve => {
+                tracing::warn!("stats track res: {serve_res:?}");
+            }
+            listeners_res = listeners_fut => {
+                tracing::warn!("listeners track res: {listeners_res:?}");
+            }
         }
 
         Ok(())
@@ -185,6 +245,7 @@ impl Publisher {
 /// music first, so song info and especially cover art never hold up audio.
 const MUSIC_PRIORITY: u8 = 192;
 const META_PRIORITY: u8 = 96;
+const STATS_PRIORITY: u8 = 64;
 
 /// Now, in microseconds since the Unix epoch.
 ///
@@ -201,8 +262,8 @@ fn wall_micros() -> eyre::Result<u64> {
         .try_into()?)
 }
 
-fn meta_frames(meta: &Metadata) -> eyre::Result<latest::Frames> {
-    Ok(Arc::from([Bytes::from(serde_json::to_vec(meta)?)]))
+fn json_frames(value: &impl Serialize) -> eyre::Result<latest::Frames> {
+    Ok(Arc::from([Bytes::from(serde_json::to_vec(value)?)]))
 }
 
 /// The next song's metadata, skipping any that were superseded before we got to them. `None`
@@ -326,10 +387,7 @@ impl<'a> PacketWriter<'a> {
         };
 
         frame.extend_from_slice(&packet.data);
-        match group.write_frame(
-            Timestamp::from_micros(timestamp_micros)?,
-            frame.freeze(),
-        ) {
+        match group.write_frame(Timestamp::from_micros(timestamp_micros)?, frame.freeze()) {
             Ok(()) => {}
             Err(err) => {
                 tracing::warn!("error writing packet to music track: {err:?}");

@@ -1,13 +1,16 @@
 // Subscribes to the radio broadcast and plays it. Mirrors src/subscriber.rs:
 // - "music": groups of frames, the first frame of each group prefixed with a TAF header
-// - "metadata": one JSON frame per song; group 0 is fetched on demand for the current song
+// - "metadata": one JSON frame per song
 // - "cover.<size>": the song's cover art, one track per size (see cover.ts)
+// - "stats": station stats
+// - "listeners": heartbeats (see listeners.ts)
 
 import { Connection, Origin, Path, Signals, Time, type Broadcast, type Track } from '@moq/net';
 import { Decoder } from './decoder';
 import { coverTrackName, parseCover, type Cover, type CoverSize } from './cover';
 import { JitterMeter, type JitterStats } from './jitter';
 import { followLatest } from './latest';
+import { heartbeat, LISTENERS_TRACK } from './listeners';
 import { AudioOutput } from './output';
 import type { Taf } from './taf';
 
@@ -28,6 +31,15 @@ export interface Metadata {
     duration_micros: number;
     /** Hash of the song's cover art, or null if it has none. See {@link Radio.cover}. */
     cover_hash: string | null;
+}
+
+/** Mirrors `StationStats` in src/publisher.rs */
+export interface StationStats {
+    listeners: number;
+    peak_listeners: number;
+    songs_played: number;
+    /** Unix ms */
+    started_at: number;
 }
 
 export type Status = 'connecting' | 'waiting' | 'playing' | 'stopped';
@@ -79,6 +91,7 @@ const MUSIC_MAX_AGE = Time.Milli(1000);
 const MUSIC_PRIORITY = 2;
 const METADATA_PRIORITY = 1;
 const COVER_PRIORITY = 0;
+const STATION_PRIORITY = 0;
 
 /** How often `stats` refreshes while playing. */
 const STATS_INTERVAL_MS = 250;
@@ -96,6 +109,7 @@ export class Radio {
     readonly #statsSig = new Signals.Signal<Stats>(emptyStats());
     /** The newest cover received, whichever song it belongs to. */
     readonly #latestCoverSig = new Signals.Signal<Cover | undefined>(undefined);
+    readonly #stationSig = new Signals.Signal<StationStats | undefined>(undefined);
 
     readonly status: Signals.Getter<Status> = this.#statusSig;
     /** The song playing now. */
@@ -103,6 +117,7 @@ export class Radio {
     /** The format of the audio playing now. */
     readonly codec: Signals.Getter<Taf | undefined> = this.#codecSig;
     readonly stats: Signals.Getter<Stats> = this.#statsSig;
+    readonly station: Signals.Getter<StationStats | undefined> = this.#stationSig;
     /**
      * The cover of the song playing now; undefined if it has none, or it hasn't arrived yet.
      * Covers come on their own track, so one is only shown once it matches the metadata.
@@ -187,6 +202,7 @@ export class Radio {
         this.#statusSig.set('stopped');
         this.#metadataSig.set(undefined);
         this.#codecSig.set(undefined);
+        this.#stationSig.set(undefined);
         this.#setLatestCover(undefined);
         this.#jitter.reset();
         this.#statsSig.set(emptyStats());
@@ -270,8 +286,7 @@ export class Radio {
             (frames) => {
                 try {
                     const cover = parseCover(frames);
-                    // Joining fetches the current cover and then gets it again from the
-                    // subscription; keep the first.
+                    // same cover can come again after a resubscribe
                     if (cover.hash === this.#latestCoverSig.peek()?.hash)
                         URL.revokeObjectURL(cover.url);
                     else this.#setLatestCover(cover);
@@ -280,6 +295,13 @@ export class Radio {
                 }
             },
         );
+        void followLatest(
+            broadcast.track('stats'),
+            { priority: STATION_PRIORITY, signal },
+            ([json]) =>
+                this.#stationSig.set(JSON.parse(new TextDecoder().decode(json)) as StationStats),
+        );
+        void heartbeat(broadcast.track(LISTENERS_TRACK), STATION_PRIORITY, signal);
         this.#status('playing');
         await this.#runMusic(music, signal);
     }

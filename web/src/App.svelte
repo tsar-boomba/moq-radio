@@ -13,6 +13,7 @@
     const codec = reactive(radio.codec);
     const stats = reactive(radio.stats);
     const cover = reactive(radio.cover);
+    const station = reactive(radio.station);
 
     let volume = $state(1);
     $effect(() => {
@@ -78,6 +79,24 @@
             </dl>
         {:else}
             <p>Nothing yet.</p>
+        {/if}
+    </section>
+
+    <section>
+        <h2>Station</h2>
+        {#if station.current}
+            <dl>
+                <dt>Listening</dt>
+                <dd>{station.current.listeners}</dd>
+                <dt>Peak listeners</dt>
+                <dd>{station.current.peak_listeners}</dd>
+                <dt>Songs played</dt>
+                <dd>{station.current.songs_played}</dd>
+                <dt>On air since</dt>
+                <dd>{new Date(station.current.started_at).toLocaleString()}</dd>
+            </dl>
+        {:else}
+            <p>No stats yet.</p>
         {/if}
     </section>
 

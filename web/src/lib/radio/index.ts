@@ -3,6 +3,7 @@ export {
     type Metadata,
     type RadioProps,
     type SongTags,
+    type StationStats,
     type Stats,
     type Status,
 } from './subscriber';

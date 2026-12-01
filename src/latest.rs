@@ -3,8 +3,9 @@
 //!
 //! Groups are only written while someone wants them: a new value is written as a group if the
 //! track has subscribers, and the current value is written when the first one arrives. With
-//! nobody subscribed, values are just held. A fetch (how a subscriber joining mid-song gets the
-//! current value) is answered on demand either way.
+//! nobody subscribed, values are just held.
+//!
+//! Readers should just subscribe, not fetch: relays cache fetched groups so they'd go stale.
 
 use std::sync::Arc;
 
@@ -29,18 +30,15 @@ pub fn create(
 )> {
     let track = broadcast.create_track(name, info.clone())?;
     let (sender, receiver) = watch::channel(None);
-    Ok((sender, serve(track, info, receiver)))
+    Ok((sender, serve(track, receiver)))
 }
 
 /// Writes a group for each new value in `latest` while the track has subscribers, and the current
-/// value when they first arrive. Answers each group request with the current value (an empty group
-/// if there is none yet). Returns once `latest`'s sender is gone.
+/// value when they first arrive. Returns once `latest`'s sender is gone.
 pub async fn serve(
     mut track: track::Producer,
-    info: track::Info,
     mut latest: watch::Receiver<Option<Frames>>,
 ) -> eyre::Result<()> {
-    let dynamic = track.dynamic();
     let mut subscribed = track.subscription().is_some();
     loop {
         tokio::select! {
@@ -59,14 +57,6 @@ pub async fn serve(
                 // The first subscriber gets the current value without waiting for the next one.
                 if subscribed && !was_subscribed && let Some(frames) = latest.borrow().clone() {
                     write_group(&mut track.append_group()?, &frames)?;
-                }
-            }
-            request = dynamic.requested_group() => {
-                let frames = latest.borrow().clone();
-                match request?.accept(info.clone()) {
-                    Ok(mut group) => write_group(&mut group, frames.as_deref().unwrap_or_default())?,
-                    // Someone else already answered it, say: not this track's problem.
-                    Err(err) => tracing::debug!("could not answer group request on {}: {err}", track.name()),
                 }
             }
         }
