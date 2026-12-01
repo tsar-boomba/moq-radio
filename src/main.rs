@@ -31,7 +31,7 @@ async fn main() -> eyre::Result<()> {
                     origin,
                     PublisherConfig {
                         songs: Arc::new(
-                            DirSongProvider::new(Path::new("/Users/ibomb/Music")).await?,
+                            DirSongProvider::new(Path::new("/Users/ibomb/radio")).await?,
                         ),
                     },
                 )
