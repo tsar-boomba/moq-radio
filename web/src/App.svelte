@@ -28,6 +28,7 @@
     })
 
     const tags = $derived(metadata.current?.tags)
+    const jitter = $derived(stats.current.jitter)
     const artists = $derived(
         tags ? (tags.artists.length ? tags.artists : tags.album_artists).join(', ') : '',
     )
@@ -35,6 +36,10 @@
     function toggle() {
         if (status.current === 'stopped') radio.start().catch((err) => console.error(err))
         else radio.stop()
+    }
+
+    function ms(value: number): string {
+        return Number.isNaN(value) ? '-' : `${Math.round(value)} ms`
     }
 
     function duration(micros: number): string {
@@ -93,6 +98,30 @@
             <dd>{stats.current.dropped}</dd>
             <dt>Drift correction</dt>
             <dd>{((stats.current.rate - 1) * 100).toFixed(3)}%</dd>
+            <dt>Transport</dt>
+            <dd>{stats.current.transport ?? '-'}</dd>
+            <dt>Device latency</dt>
+            <dd>{ms(stats.current.deviceLatency * 1000)}</dd>
         </dl>
+    </section>
+
+    <section>
+        <h2>Arrival jitter (last 10 s)</h2>
+        {#if jitter}
+            <dl>
+                <dt>Late by, p50 / p95 / p99</dt>
+                <dd>{ms(jitter.p50)} / {ms(jitter.p95)} / {ms(jitter.p99)}</dd>
+                <dt>Late by, worst</dt>
+                <dd>{ms(jitter.max)}</dd>
+                <dt>p95 by position in group</dt>
+                <dd>{jitter.byPosition.map((late, i) => `#${i}: ${ms(late)}`).join(', ')}</dd>
+                <dt>One-way delay</dt>
+                <dd>{ms(jitter.minDelay)} (if clocks agree)</dd>
+                <dt>Frames</dt>
+                <dd>{jitter.samples}</dd>
+            </dl>
+        {:else}
+            <p>No frames yet.</p>
+        {/if}
     </section>
 </main>

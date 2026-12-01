@@ -9,3 +9,4 @@ export {
 export type { Taf, TafCodec } from './taf'
 export { bindMediaSession } from './media-session'
 export type { Cover, CoverSize } from './cover'
+export type { JitterStats } from './jitter'

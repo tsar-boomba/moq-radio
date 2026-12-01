@@ -6,6 +6,7 @@
 import { Connection, Origin, Path, Signals, Time, type Broadcast, type Track } from '@moq/net'
 import { Decoder } from './decoder'
 import { coverTrackName, parseCover, type Cover, type CoverSize } from './cover'
+import { JitterMeter, type JitterStats } from './jitter'
 import { followLatest } from './latest'
 import { AudioOutput } from './output'
 import type { Taf } from './taf'
@@ -45,6 +46,24 @@ export interface Stats {
     dropped: number
     /** Drift correction: playback speed relative to normal, e.g. 1.0005. */
     rate: number
+    /** How unevenly music frames arrive; undefined until some have. */
+    jitter: JitterStats | undefined
+    /** Seconds the audio device and its driver add after the worklet (base + output latency). */
+    deviceLatency: number
+    /** What the relay connection runs over; WebSocket is the TCP fallback. */
+    transport: Connection.Transport | undefined
+}
+
+function emptyStats(): Stats {
+    return {
+        buffered: 0,
+        underruns: 0,
+        dropped: 0,
+        rate: 1,
+        jitter: undefined,
+        deviceLatency: 0,
+        transport: undefined,
+    }
 }
 
 /**
@@ -74,12 +93,7 @@ export class Radio {
     readonly #statusSig = new Signals.Signal<Status>('stopped')
     readonly #metadataSig = new Signals.Signal<Metadata | undefined>(undefined)
     readonly #codecSig = new Signals.Signal<Taf | undefined>(undefined)
-    readonly #statsSig = new Signals.Signal<Stats>({
-        buffered: 0,
-        underruns: 0,
-        dropped: 0,
-        rate: 1,
-    })
+    readonly #statsSig = new Signals.Signal<Stats>(emptyStats())
     /** The newest cover received, whichever song it belongs to. */
     readonly #latestCoverSig = new Signals.Signal<Cover | undefined>(undefined)
 
@@ -103,6 +117,7 @@ export class Radio {
     #ctx?: AudioContext
     #output?: AudioOutput
     #decoder?: Decoder
+    readonly #jitter = new JitterMeter()
     /** Bumped whenever playback is reset, so audio from before can be told apart and dropped. */
     #epoch = 0
     #connection?: Connection
@@ -173,7 +188,8 @@ export class Radio {
         this.#metadataSig.set(undefined)
         this.#codecSig.set(undefined)
         this.#setLatestCover(undefined)
-        this.#statsSig.set({ buffered: 0, underruns: 0, dropped: 0, rate: 1 })
+        this.#jitter.reset()
+        this.#statsSig.set(emptyStats())
     }
 
     get volume(): number {
@@ -197,13 +213,16 @@ export class Radio {
 
     #updateStats() {
         const o = this.#output
-        if (o)
-            this.#statsSig.set({
-                buffered: o.buffered,
-                underruns: o.underruns,
-                dropped: o.dropped,
-                rate: o.rate,
-            })
+        if (!o) return
+        this.#statsSig.set({
+            buffered: o.buffered,
+            underruns: o.underruns,
+            dropped: o.dropped,
+            rate: o.rate,
+            jitter: this.#jitter.stats(),
+            deviceLatency: o.ctx.baseLatency + (o.ctx.outputLatency || 0),
+            transport: this.#connection?.transport.peek(),
+        })
     }
 
     #current?: Broadcast.Consumer
@@ -216,6 +235,7 @@ export class Radio {
         // Drop what was buffered or is still being decoded for the previous broadcast.
         this.#epoch++
         this.#output?.reset(this.#epoch)
+        this.#jitter.reset()
         this.#decoder?.reset(this.#epoch)
 
         if (!broadcast) {
@@ -282,12 +302,11 @@ export class Radio {
                 joined = true
             }
             try {
-                let first = true
-                for (;;) {
+                for (let position = 0; ; position++) {
                     const frame = await group.readFrame()
                     if (!frame || signal.aborted) break
-                    decoder.decode(frame.payload, frame.timestamp.asMicros(), first)
-                    first = false
+                    this.#jitter.record(frame.timestamp.asMicros(), position)
+                    decoder.decode(frame.payload, frame.timestamp.asMicros(), position === 0)
                 }
             } catch (err) {
                 // A group the relay or our cache dropped (too old, evicted): carry on with the next.
