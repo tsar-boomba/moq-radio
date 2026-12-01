@@ -1,8 +1,10 @@
+use serde::{Deserialize, Serialize};
+
 /// Tag values bigger than this are skipped.
 pub const TAG_LIMIT: usize = 4 * 1024;
 
 /// The tags read from one file.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SongTags {
     pub title: Option<String>,
     pub artists: Vec<String>,

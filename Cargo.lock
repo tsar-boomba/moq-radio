@@ -1758,6 +1758,8 @@ dependencies = [
  "moq-tokio",
  "opus",
  "rubato",
+ "serde",
+ "serde_json",
  "smallvec",
  "symphonia",
  "tokio",

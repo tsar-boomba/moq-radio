@@ -2,6 +2,7 @@ use std::{ops::Deref, sync::Arc};
 
 use eyre::{Context, ContextCompat, eyre};
 use moq_net::Timestamp;
+use serde::{Deserialize, Serialize};
 use symphonia::core::{
     codecs::audio::{
         AudioCodecId, AudioCodecParameters,
@@ -26,10 +27,12 @@ pub struct Demuxer {
     last_ts_micros: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Metadata {
     tags: SongTags,
+    #[serde(skip)]
     audio_codec_params: AudioCodecParameters,
+    #[serde(skip)]
     time_base: TimeBase,
     duration_micros: u64,
 }
@@ -154,6 +157,15 @@ impl Demuxer {
 }
 
 impl Packet {
+    pub fn metadata(&self) -> &Arc<Metadata> {
+        &self.metadata
+    }
+
+    /// ptr equality
+    pub fn same_meta(&self, other: &Arc<Metadata>) -> bool {
+        Arc::ptr_eq(&self.metadata, other)
+    }
+
     pub fn params(&self) -> &AudioCodecParameters {
         &self.metadata.audio_codec_params
     }

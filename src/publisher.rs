@@ -1,12 +1,15 @@
 use std::{sync::Arc, time::Duration};
 
 use moq_net::{Timescale, Timestamp, bytes::BytesMut, group, origin::Route, track};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{broadcast, mpsc},
+    time::Instant,
+};
 use tracing::debug_span;
 
 use crate::{
     RADIO_BROADCAST,
-    demuxer::{Demuxer, Packet},
+    demuxer::{Demuxer, Metadata, Packet},
     songs::SongProvider,
     taf::{self, EncodedTaf},
 };
@@ -41,8 +44,13 @@ impl Publisher {
             "music",
             track::Info::default().with_timescale(Timescale::MICRO),
         )?;
+        let mut meta_track = broadcast.create_track(
+            "metadata",
+            track::Info::default().with_timescale(Timescale::MICRO),
+        )?;
 
         let (packet_sender, mut packet_recv) = mpsc::channel(16);
+        let (new_song_send, mut new_song_recv) = broadcast::channel(1);
         let demux_fut = demux_task(self.songs.clone(), packet_sender);
 
         let pub_fut = async move {
@@ -52,6 +60,7 @@ impl Publisher {
             let mut next_due = Instant::now();
             // When the track last had a subscriber.
             let mut last_demand = Instant::now();
+            let mut last_metadata = Arc::new(Metadata::default());
             // Not writing packets, since nobody has subscribed for `IDLE_AFTER`. Songs keep
             // playing on schedule either way, like a radio station nobody is tuned in to.
             let mut idle = false;
@@ -60,6 +69,12 @@ impl Publisher {
                 let Some(packet) = packet_recv.recv().await else {
                     return Ok::<_, eyre::Report>(());
                 };
+
+                if !packet.same_meta(&last_metadata) {
+                    // Broadcast out new meta so we can publish meta track
+                    new_song_send.send(packet.metadata().clone()).ok();
+                    last_metadata = packet.metadata().clone();
+                }
 
                 let now = Instant::now();
                 if music_track.subscription().is_some() {
@@ -91,12 +106,38 @@ impl Publisher {
             }
         };
 
+        let meta_fut = async move {
+            // Publish new meta to the track/respond to requests for the track
+            let meta_dynamic = meta_track.dynamic();
+            let mut latest_meta = Arc::new(Metadata::default());
+
+            loop {
+                tokio::select! {
+                    new_meta = new_song_recv.recv() => {
+                        let new_meta = new_meta?;
+                        latest_meta = new_meta;
+                        meta_track.write_frame(Timestamp::now(), serde_json::to_vec(&*latest_meta)?)?;
+                    }
+                    request = meta_dynamic.requested_group() => {
+                        let mut group = request?.accept(track::Info::default().with_timescale(Timescale::MICRO))?;
+                        group.write_frame(Timestamp::now(), serde_json::to_vec(&*latest_meta)?).ok();
+                    }
+                }
+            }
+
+            #[allow(unreachable_code)]
+            Ok::<_, eyre::Report>(())
+        };
+
         tokio::select! {
             demux_res = demux_fut => {
                 tracing::warn!("demux task res: {demux_res:?}");
             },
             pub_res = pub_fut => {
                 tracing::warn!("pub task res: {pub_res:?}");
+            }
+            meta_res = meta_fut => {
+                tracing::warn!("meta task res: {meta_res:?}");
             }
         }
 
