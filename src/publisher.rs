@@ -1,12 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use moq_net::{
-    Timescale, Timestamp,
-    bytes::{Bytes, BytesMut},
-    group,
-    origin::Route,
-    track,
-};
+use moq_net::{Timescale, bytes::Bytes, origin::Route, track};
 use serde::Serialize;
 use tokio::{
     sync::{broadcast, mpsc, watch},
@@ -20,15 +14,12 @@ use crate::{
     demuxer::{Demuxer, Metadata, Packet},
     latest, listeners,
     songs::SongProvider,
-    taf::{self, EncodedTaf},
-    timeline,
+    taf, timeline,
+    writer::FrameWriter,
 };
 
 /// How far behind before we stop catching up
 const MAX_BEHIND: Duration = Duration::from_millis(500);
-
-/// Stop writing after this long with no subscribers
-const IDLE_AFTER: Duration = Duration::from_secs(30);
 
 /// Min time between stats updates
 const STATS_MIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -50,6 +41,7 @@ struct StationStats {
 pub struct Publisher {
     origin: moq_net::origin::Producer,
     songs: Arc<dyn SongProvider>,
+    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
     voice: Option<VoiceConfig>,
 }
 
@@ -76,11 +68,27 @@ impl Publisher {
 
     pub async fn run(self) -> eyre::Result<()> {
         tracing::info!("Starting publisher task");
-        if let Some(voice) = &self.voice {
-            // TODO: voice track
-            tracing::warn!("voice track not implemented yet, ignoring {voice:?}");
-        }
         let broadcast = self.origin.publish(RADIO_BROADCAST, Route::default())?;
+        #[cfg(feature = "voice")]
+        let (voice, voice_fut) = match &self.voice {
+            Some(config) => {
+                let track = broadcast.create_track(
+                    crate::voice::TRACK,
+                    track::Info::default()
+                        .with_timescale(Timescale::MICRO)
+                        .with_priority(MUSIC_PRIORITY),
+                )?;
+                let (voice, fut) = crate::voice::start(config, track)?;
+                (Some(voice), futures_or_pending(Some(fut)))
+            }
+            None => (None, futures_or_pending(None)),
+        };
+        #[cfg(not(feature = "voice"))]
+        let voice_fut = std::future::pending::<eyre::Result<()>>();
+        #[cfg(feature = "voice")]
+        let mut live_recv = voice.as_ref().map(|v| v.live.clone());
+        #[cfg(not(feature = "voice"))]
+        let mut live_recv: Option<watch::Receiver<bool>> = None;
         let music_track = broadcast.create_track(
             "music",
             track::Info::default()
@@ -119,15 +127,12 @@ impl Publisher {
         let demux_fut = demux_task(self.songs.clone(), packet_sender);
 
         let pub_fut = async move {
-            let mut writer = PacketWriter::new(&music_track);
+            let mut writer = FrameWriter::new(music_track);
             // advanced by packet duration so sleep overshoot doesn't add up
             let mut next_due = Instant::now();
             // wall clock version of `next_due`, frames are stamped with it for jitter measuring
             let mut due_micros = timeline::now_micros()?;
-            let mut last_demand = Instant::now();
             let mut last_metadata = Arc::new(Metadata::default());
-            // songs keep playing on schedule while idle, we just don't write
-            let mut idle = false;
 
             loop {
                 let Some(packet) = packet_recv.recv().await else {
@@ -140,24 +145,8 @@ impl Publisher {
                     last_metadata = packet.metadata().clone();
                 }
 
-                let now = Instant::now();
-                if music_track.subscription().is_some() {
-                    last_demand = now;
-                }
-                let no_demand = now.duration_since(last_demand) >= IDLE_AFTER;
-                if no_demand != idle {
-                    idle = no_demand;
-                    if idle {
-                        tracing::info!("no subscribers for {IDLE_AFTER:?}, pausing writes");
-                        // so we resume with a new group (and TAF)
-                        writer.reset()?;
-                    } else {
-                        tracing::info!("subscriber joined, resuming writes");
-                    }
-                }
-                if !idle {
-                    writer.write_packet(&packet, due_micros).await?;
-                }
+                // songs keep playing on schedule while idle, the writer just drops them
+                writer.write(&taf::encode(packet.params())?, &packet.data, due_micros)?;
 
                 // resync after a stall instead of bursting
                 let now = Instant::now();
@@ -193,6 +182,7 @@ impl Publisher {
         let stats_fut = async move {
             let mut stats = StationStats {
                 started_at: timeline::now_micros()? / 1000,
+                voice: live_recv.is_some(),
                 ..Default::default()
             };
             loop {
@@ -209,6 +199,9 @@ impl Publisher {
                             return Ok(());
                         }
                         stats.songs_played += 1;
+                    }
+                    Some(live) = live_changed(&mut live_recv) => {
+                        stats.live = live;
                     }
                 }
                 stats.listeners = *listeners_recv.borrow_and_update();
@@ -241,6 +234,9 @@ impl Publisher {
             serve_res = stats_serve => {
                 tracing::warn!("stats track res: {serve_res:?}");
             }
+            voice_res = voice_fut => {
+                tracing::warn!("voice task res: {voice_res:?}");
+            }
             listeners_res = listeners_fut => {
                 tracing::warn!("listeners track res: {listeners_res:?}");
             }
@@ -254,6 +250,26 @@ impl Publisher {
 const MUSIC_PRIORITY: u8 = 192;
 const META_PRIORITY: u8 = 96;
 const STATS_PRIORITY: u8 = 64;
+
+/// `None` once the sender's gone, pending forever without a voice track
+async fn live_changed(live: &mut Option<watch::Receiver<bool>>) -> Option<bool> {
+    let Some(recv) = live else {
+        return std::future::pending().await;
+    };
+    recv.changed().await.ok()?;
+    Some(*recv.borrow_and_update())
+}
+
+/// Runs `fut`, or never finishes without one
+#[cfg(feature = "voice")]
+async fn futures_or_pending(
+    fut: Option<impl Future<Output = eyre::Result<()>>>,
+) -> eyre::Result<()> {
+    match fut {
+        Some(fut) => fut.await,
+        None => std::future::pending().await,
+    }
+}
 
 fn json_frames(value: &impl Serialize) -> eyre::Result<latest::Frames> {
     Ok(Arc::from([Bytes::from(serde_json::to_vec(value)?)]))
@@ -321,71 +337,5 @@ async fn demux_task(songs: Arc<dyn SongProvider>, packet_sender: mpsc::Sender<Pa
                 return;
             };
         }
-    }
-}
-
-struct PacketWriter<'a> {
-    /// Timeline slot of the open group
-    group_slot: u64,
-    track: &'a track::Producer,
-    group: Option<group::Producer>,
-    last_taf: EncodedTaf,
-}
-
-impl<'a> PacketWriter<'a> {
-    fn new(track: &'a track::Producer) -> Self {
-        Self {
-            track,
-            group: None,
-            group_slot: 0,
-            last_taf: EncodedTaf::default(),
-        }
-    }
-
-    /// Finishes current group (if any) and resets internal state.
-    fn reset(&mut self) -> eyre::Result<()> {
-        if let Some(group) = &self.group {
-            group.finish()?;
-        }
-
-        self.last_taf = EncodedTaf::default();
-        self.group = None;
-
-        Ok(())
-    }
-
-    async fn write_packet(&mut self, packet: &Packet, timestamp_micros: u64) -> eyre::Result<()> {
-        let packet_taf = taf::encode(packet.params())?;
-        let slot = timeline::group_slot(timestamp_micros);
-        if self.last_taf != packet_taf || self.group_slot != slot {
-            // Need to start new group.
-            self.reset()?;
-        }
-
-        let mut frame = BytesMut::with_capacity(packet_taf.len() + packet.data.len());
-        let group = match &mut self.group {
-            Some(group) => group,
-            None => {
-                // Start new group and write taf
-                let group = self.track.append_group()?;
-                packet_taf.write_to(&mut frame);
-                self.last_taf = packet_taf;
-                self.group_slot = slot;
-                self.group = Some(group);
-                self.group.as_mut().unwrap()
-            }
-        };
-
-        frame.extend_from_slice(&packet.data);
-        match group.write_frame(Timestamp::from_micros(timestamp_micros)?, frame.freeze()) {
-            Ok(()) => {}
-            Err(err) => {
-                tracing::warn!("error writing packet to music track: {err:?}");
-                // TODO: skip or something, just think harder
-                std::process::exit(1);
-            }
-        };
-
-        Ok(())
     }
 }

@@ -11,6 +11,9 @@ pub mod songs;
 pub mod subscriber;
 pub mod taf;
 pub mod timeline;
+#[cfg(feature = "voice")]
+pub mod voice;
+pub mod writer;
 pub mod tags;
 
 const RADIO_BROADCAST: &str = "ibomb";
