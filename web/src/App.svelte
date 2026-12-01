@@ -91,6 +91,8 @@
             <dd>{stats.current.underruns}</dd>
             <dt>Dropped</dt>
             <dd>{stats.current.dropped}</dd>
+            <dt>Drift correction</dt>
+            <dd>{((stats.current.rate - 1) * 100).toFixed(3)}%</dd>
         </dl>
     </section>
 </main>

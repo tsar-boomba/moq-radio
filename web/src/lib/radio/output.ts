@@ -1,21 +1,11 @@
-// Plays decoded AudioData by scheduling it back to back on the AudioContext clock.
-// Each chunk becomes an AudioBufferSourceNode started exactly where the previous one ends,
-// so the stream is gapless as long as audio arrives ahead of the playhead.
+// Plays decoded audio through an AudioWorklet (see output.worklet.ts), which buffers it,
+// resamples it to the device rate and corrects clock drift on the audio thread. The audio
+// itself comes straight from the decoder worker (see decoder.ts); this side sets up the graph
+// and relays control messages and stats.
 
-/**
- * Audio queued before playback starts, and again after an underrun. Covers the network jitter,
- * which is around 200-300ms.
- */
-const PREBUFFER_S = 0.4
-
-/**
- * Most audio queued ahead of the playhead; chunks that would go past it are dropped. Keeps
- * latency near the prebuffer: on joining, the relay sends up to a second of cached groups at
- * once (the subscription's max age), and without this cap that burst would stay queued, adding
- * its length to the latency for the rest of the session. The slack above the prebuffer absorbs
- * ordinary bursts after a stall without dropping anything.
- */
-const MAX_AHEAD_S = PREBUFFER_S + 0.2
+import type { ToWorklet, WorkletStats } from './output.worklet'
+// oxlint-disable-next-line import/default -- a Vite import: the bundled worklet's URL, not the module
+import workletUrl from './output.worklet.ts?worker&url'
 
 export class AudioOutput {
     readonly ctx: AudioContext
@@ -28,12 +18,16 @@ export class AudioOutput {
      * between the two is audible as pitch wobble and crackles while they settle.
      */
     readonly #anchor: HTMLAudioElement
-    /** Context time at which the next chunk should start; 0 when nothing is scheduled. */
-    #next = 0
-    readonly #sources = new Set<AudioBufferSourceNode>()
+    #node?: AudioWorkletNode
+    /** Resolves once the worklet is loaded; connect the decoder after this. */
+    readonly ready: Promise<void>
 
+    /** Seconds of audio buffered ahead of the playhead. */
+    buffered = 0
     underruns = 0
     dropped = 0
+    /** Drift correction: playback speed relative to normal, e.g. 1.0005. */
+    rate = 1
 
     constructor(ctx: AudioContext) {
         this.ctx = ctx
@@ -41,6 +35,22 @@ export class AudioOutput {
         this.#gain.connect(ctx.destination)
         this.#anchor = new Audio(silenceUrl())
         this.#anchor.loop = true
+
+        this.ready = ctx.audioWorklet.addModule(workletUrl).then(() => {
+            const node = new AudioWorkletNode(ctx, 'radio-output', {
+                numberOfInputs: 0,
+                outputChannelCount: [2],
+            })
+            node.port.addEventListener('message', (e: MessageEvent<WorkletStats>) => {
+                this.buffered = e.data.buffered
+                this.underruns = e.data.underruns
+                this.dropped = e.data.dropped
+                this.rate = e.data.rate
+            })
+            node.port.start()
+            node.connect(this.#gain)
+            this.#node = node
+        })
     }
 
     /** Starts the silent media element. Call within a user gesture, or the browser may refuse. */
@@ -52,76 +62,27 @@ export class AudioOutput {
         this.#gain.gain.value = v
     }
 
-    /** Seconds of audio scheduled past the playhead. */
-    get buffered(): number {
-        return Math.max(0, this.#next - this.ctx.currentTime)
+    /** Lets the worklet take audio from `port` (the decoder worker's end of a channel). */
+    connect(port: MessagePort) {
+        this.#post({ type: 'port', port }, [port])
     }
 
-    /** Schedules `data` and closes it. */
-    push(data: AudioData) {
-        try {
-            const now = this.ctx.currentTime
-            if (this.#next < now) {
-                // Ran dry (or never started): leave some headroom before resuming.
-                if (this.#next !== 0) this.underruns++
-                this.#next = now + PREBUFFER_S
-            } else if (this.#next + data.duration / 1e6 - now > MAX_AHEAD_S) {
-                this.dropped++
-                return
-            }
-
-            const buffer = this.#toBuffer(data)
-            const src = this.ctx.createBufferSource()
-            src.buffer = buffer
-            src.connect(this.#gain)
-            src.addEventListener(
-                'ended',
-                () => {
-                    src.disconnect()
-                    this.#sources.delete(src)
-                },
-                { once: true },
-            )
-            src.start(this.#next)
-            this.#sources.add(src)
-            this.#next += buffer.duration
-        } finally {
-            data.close()
-        }
-    }
-
-    /** Stops everything scheduled, e.g. before switching to a new broadcast. */
-    reset() {
-        const sources = [...this.#sources]
-        this.#sources.clear()
-        for (const src of sources) {
-            src.stop()
-            src.disconnect()
-        }
-        this.#next = 0
+    /** Drops everything buffered; from now on only audio tagged with `epoch` plays. */
+    reset(epoch: number) {
+        this.#post({ type: 'reset', epoch })
     }
 
     close() {
-        this.reset()
+        this.#node?.port.close()
+        this.#node?.disconnect()
         this.#gain.disconnect()
         this.#anchor.pause()
         this.#anchor.removeAttribute('src')
         this.#anchor.load()
     }
 
-    #toBuffer(data: AudioData): AudioBuffer {
-        // The buffer keeps the source rate; the source node resamples to the context rate.
-        const buffer = this.ctx.createBuffer(
-            data.numberOfChannels,
-            data.numberOfFrames,
-            data.sampleRate,
-        )
-        for (let ch = 0; ch < data.numberOfChannels; ch++) {
-            const plane = new Float32Array(data.numberOfFrames)
-            data.copyTo(plane, { planeIndex: ch, format: 'f32-planar' })
-            buffer.copyToChannel(plane, ch)
-        }
-        return buffer
+    #post(msg: ToWorklet, transfer: Transferable[] = []) {
+        this.#node?.port.postMessage(msg, transfer)
     }
 }
 

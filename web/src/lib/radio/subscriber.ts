@@ -4,10 +4,11 @@
 // - "cover.<size>": the song's cover art, one track per size (see cover.ts)
 
 import { Connection, Origin, Path, Signals, Time, type Broadcast, type Track } from '@moq/net'
+import { Decoder } from './decoder'
 import { coverTrackName, parseCover, type Cover, type CoverSize } from './cover'
 import { followLatest } from './latest'
 import { AudioOutput } from './output'
-import { decodeTaf, decoderConfig, sameTaf, type Taf } from './taf'
+import type { Taf } from './taf'
 
 export interface SongTags {
     title: string | null
@@ -42,6 +43,8 @@ export interface Stats {
     buffered: number
     underruns: number
     dropped: number
+    /** Drift correction: playback speed relative to normal, e.g. 1.0005. */
+    rate: number
 }
 
 /**
@@ -71,7 +74,12 @@ export class Radio {
     readonly #statusSig = new Signals.Signal<Status>('stopped')
     readonly #metadataSig = new Signals.Signal<Metadata | undefined>(undefined)
     readonly #codecSig = new Signals.Signal<Taf | undefined>(undefined)
-    readonly #statsSig = new Signals.Signal<Stats>({ buffered: 0, underruns: 0, dropped: 0 })
+    readonly #statsSig = new Signals.Signal<Stats>({
+        buffered: 0,
+        underruns: 0,
+        dropped: 0,
+        rate: 1,
+    })
     /** The newest cover received, whichever song it belongs to. */
     readonly #latestCoverSig = new Signals.Signal<Cover | undefined>(undefined)
 
@@ -94,6 +102,9 @@ export class Radio {
     #volume = 1
     #ctx?: AudioContext
     #output?: AudioOutput
+    #decoder?: Decoder
+    /** Bumped whenever playback is reset, so audio from before can be told apart and dropped. */
+    #epoch = 0
     #connection?: Connection
     #request?: Origin.Requesting
     #unwatch?: () => void
@@ -115,12 +126,13 @@ export class Radio {
         this.#output.volume = this.#volume
         this.#status('connecting')
         try {
-            await Promise.all([ctx.resume(), this.#output.play()])
+            await Promise.all([ctx.resume(), this.#output.play(), this.#output.ready])
         } catch (err) {
             if (this.#ctx === ctx) this.stop()
             throw err
         }
         if (this.#ctx !== ctx) return // stopped while starting
+        this.#decoder = new Decoder(this.#output, (taf) => this.#codecSig.set(taf))
         this.#statsTimer = setInterval(() => this.#updateStats(), STATS_INTERVAL_MS)
 
         const origin = new Origin.Producer()
@@ -144,6 +156,7 @@ export class Radio {
         this.#unwatchConnection?.()
         this.#request?.close()
         this.#connection?.close()
+        this.#decoder?.close()
         this.#output?.close()
         void this.#ctx?.close()
         this.#current = undefined
@@ -152,6 +165,7 @@ export class Radio {
             this.#unwatchConnection =
             this.#request =
             this.#connection =
+            this.#decoder =
             this.#output =
             this.#ctx =
                 undefined
@@ -159,7 +173,7 @@ export class Radio {
         this.#metadataSig.set(undefined)
         this.#codecSig.set(undefined)
         this.#setLatestCover(undefined)
-        this.#statsSig.set({ buffered: 0, underruns: 0, dropped: 0 })
+        this.#statsSig.set({ buffered: 0, underruns: 0, dropped: 0, rate: 1 })
     }
 
     get volume(): number {
@@ -184,7 +198,12 @@ export class Radio {
     #updateStats() {
         const o = this.#output
         if (o)
-            this.#statsSig.set({ buffered: o.buffered, underruns: o.underruns, dropped: o.dropped })
+            this.#statsSig.set({
+                buffered: o.buffered,
+                underruns: o.underruns,
+                dropped: o.dropped,
+                rate: o.rate,
+            })
     }
 
     #current?: Broadcast.Consumer
@@ -194,7 +213,10 @@ export class Radio {
 
         this.#session?.abort()
         this.#session = undefined
-        this.#output?.reset()
+        // Drop what was buffered or is still being decoded for the previous broadcast.
+        this.#epoch++
+        this.#output?.reset(this.#epoch)
+        this.#decoder?.reset(this.#epoch)
 
         if (!broadcast) {
             this.#status('waiting')
@@ -243,9 +265,7 @@ export class Radio {
     }
 
     async #runMusic(sub: Track.Subscriber, signal: AbortSignal) {
-        const decoder = new Decoder(this.#output!, (taf) => this.#codecSig.set(taf))
-        signal.addEventListener('abort', () => decoder.close(), { once: true })
-
+        const decoder = this.#decoder!
         let joined = false
         for (;;) {
             const group = await sub.recvGroup()
@@ -277,64 +297,5 @@ export class Radio {
                 group.close()
             }
         }
-    }
-}
-
-/** Wraps a WebCodecs AudioDecoder, reconfiguring it whenever the TAF header changes. */
-class Decoder {
-    #decoder?: AudioDecoder
-    #taf?: Uint8Array
-    readonly #output: AudioOutput
-    readonly #onCodec: (taf: Taf) => void
-
-    constructor(output: AudioOutput, onCodec: (taf: Taf) => void) {
-        this.#output = output
-        this.#onCodec = onCodec
-    }
-
-    /** `payload` starts with a TAF header when `first` is set. */
-    decode(payload: Uint8Array, timestampMicros: number, first: boolean) {
-        let data = payload
-        if (first) {
-            const taf = decodeTaf(payload)
-            const header = payload.subarray(0, taf.length)
-            if (
-                !this.#taf ||
-                !sameTaf(header, this.#taf) ||
-                this.#decoder?.state !== 'configured'
-            ) {
-                this.#configure(taf)
-                this.#taf = header.slice()
-            }
-            data = payload.subarray(taf.length)
-        }
-
-        // Until a group with a header has configured us, there is nothing to decode with.
-        if (this.#decoder?.state !== 'configured') return
-
-        this.#decoder.decode(
-            new EncodedAudioChunk({ type: 'key', timestamp: timestampMicros, data }),
-        )
-    }
-
-    #configure(taf: Taf) {
-        const config = decoderConfig(taf)
-        if (!this.#decoder || this.#decoder.state === 'closed') {
-            this.#decoder = new AudioDecoder({
-                output: (audio) => this.#output.push(audio),
-                error: (err) => {
-                    // The decoder closes itself on error; the next header recreates it.
-                    console.warn('audio decoder error', err)
-                    this.#taf = undefined
-                },
-            })
-        }
-        this.#decoder.configure(config)
-        console.info('configured decoder', config)
-        this.#onCodec(taf)
-    }
-
-    close() {
-        if (this.#decoder && this.#decoder.state !== 'closed') this.#decoder.close()
     }
 }
