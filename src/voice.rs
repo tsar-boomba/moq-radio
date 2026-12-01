@@ -29,7 +29,7 @@ const RATE: u32 = 48_000;
 /// 20ms
 pub const FRAME: usize = 960;
 const FRAME_MICROS: u64 = 20_000;
-const BITRATE: i32 = 64_000;
+const BITRATE: i32 = 32_000;
 
 /// Mic audio kept buffered to absorb callback jitter
 const TARGET_BUFFER: Duration = Duration::from_millis(40);
@@ -88,7 +88,8 @@ async fn run(
 ) -> eyre::Result<()> {
     let taf = writer::opus_taf(1)?;
     let mut writer = writer::FrameWriter::new(track);
-    let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
+    // not Voip, its speech coder mangles whistles and other tones
+    let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Audio)?;
     encoder.set_bitrate(opus::Bitrate::Bits(BITRATE))?;
     let mut packet = vec![0u8; 4000];
     let mut input = MicInput::new(mic)?;
@@ -465,6 +466,36 @@ mod tests {
         let mut loud = tone(0.5);
         agc.apply(&mut loud, true);
         assert!(loud.iter().all(|s| s.abs() <= CEILING + 1e-3), "limited");
+    }
+
+    #[test]
+    fn loud_whistle_stays_smooth() {
+        // 2kHz whistle wobbling in level, loud enough that the limiter works hard
+        let freq = 2_000.0;
+        let mut agc = AutoGain::default();
+        let mut prev = 0f32;
+        let mut worst = 0f32;
+        for f in 0..100 {
+            let mut frame: Vec<f32> = (0..FRAME)
+                .map(|i| {
+                    let n = (f * FRAME + i) as f32;
+                    let level = 0.3 + 0.25 * (n / RATE as f32 * 3.0).sin();
+                    level * (n * 2.0 * std::f32::consts::PI * freq / RATE as f32).sin()
+                })
+                .collect();
+            agc.apply(&mut frame, true);
+            for s in frame {
+                assert!(s.abs() <= CEILING + 1e-3, "clipped: {s}");
+                worst = worst.max((s - prev).abs());
+                prev = s;
+            }
+        }
+        // a clean sine at the ceiling never moves more than this between samples
+        let max_slope = 2.0 * std::f32::consts::PI * freq / RATE as f32 * CEILING;
+        assert!(
+            worst <= max_slope * 1.1,
+            "jumped {worst}, a sine moves at most {max_slope}"
+        );
     }
 
     #[test]

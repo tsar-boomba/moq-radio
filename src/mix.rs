@@ -31,6 +31,10 @@ const DUCK_RELEASE: Duration = Duration::from_millis(500);
 /// Start ducking this far before the voice comes in
 const DUCK_LOOKAHEAD: usize = 2_400;
 
+/// Mix peaks above this get limited
+const CEILING: f32 = 0.95;
+const LIMIT_RELEASE: Duration = Duration::from_millis(100);
+
 /// Music this far off where it should be gets placed again
 const MAX_DRIFT_MICROS: u64 = 20_000;
 
@@ -62,6 +66,9 @@ pub async fn run(
     let mut voice_buf = TimedBuffer::<f32>::default();
     let mut open_buf = TimedBuffer::<bool>::default();
     let mut duck = 1.0f32;
+    // peak envelope for the limiter
+    let mut peak = 0f32;
+    let release = (-1.0 / (LIMIT_RELEASE.as_secs_f32() * RATE as f32)).exp();
     let mut out = vec![0f32; FRAME * 2];
     let mut active = false;
 
@@ -117,8 +124,12 @@ pub async fn run(
                 let step = (1.0 - DUCK_GAIN) / (ramp.as_secs_f32() * RATE as f32);
                 for (i, ([l, r], v)) in music.iter().zip(&voice).enumerate() {
                     duck = if duck > target { (duck - step).max(target) } else { (duck + step).min(target) };
-                    out[i * 2] = (l * duck + v).clamp(-1.0, 1.0);
-                    out[i * 2 + 1] = (r * duck + v).clamp(-1.0, 1.0);
+                    let (l, r) = (l * duck + v, r * duck + v);
+                    // smooth limiter instead of hard clipping
+                    peak = l.abs().max(r.abs()).max(peak * release);
+                    let gain = (CEILING / peak).min(1.0);
+                    out[i * 2] = l * gain;
+                    out[i * 2 + 1] = r * gain;
                 }
 
                 let len = encoder.encode_float(&out, &mut packet)?;
