@@ -13,6 +13,11 @@ on:
 
     workflow_dispatch:
 
+# One deploy at a time, and let a running one finish. Its pretty fast so no need to rush.
+concurrency:
+    group: pages
+    cancel-in-progress: false
+
 jobs:
     build-pages:
         runs-on: ubuntu-latest
