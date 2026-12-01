@@ -68,7 +68,8 @@ impl FrameWriter {
         Ok(())
     }
 
-    fn wanted(&mut self) -> eyre::Result<bool> {
+    /// False once nobody's been subscribed for a while
+    pub fn wanted(&mut self) -> eyre::Result<bool> {
         let now = Instant::now();
         if self.track.subscription().is_some() {
             self.last_demand = now;

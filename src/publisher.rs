@@ -12,7 +12,7 @@ use crate::{
     RADIO_BROADCAST,
     cover::{COVER_PRIORITY, COVER_SIZES, CoverTracks},
     demuxer::{Demuxer, Metadata, Packet},
-    latest, listeners,
+    latest, listeners, mix,
     songs::SongProvider,
     taf, timeline,
     writer::FrameWriter,
@@ -87,6 +87,10 @@ impl Publisher {
         let voice_fut = std::future::pending::<eyre::Result<()>>();
         #[cfg(feature = "voice")]
         let mut live_recv = voice.as_ref().map(|v| v.live.clone());
+        #[cfg(feature = "voice")]
+        let voice_frames = voice.as_ref().map(|v| v.frames.subscribe());
+        #[cfg(not(feature = "voice"))]
+        let voice_frames = None;
         #[cfg(not(feature = "voice"))]
         let mut live_recv: Option<watch::Receiver<bool>> = None;
         let music_track = broadcast.create_track(
@@ -118,6 +122,15 @@ impl Publisher {
                 .with_priority(COVER_PRIORITY),
         )?;
 
+        let radio_track = broadcast.create_track(
+            mix::TRACK,
+            track::Info::default()
+                .with_timescale(Timescale::MICRO)
+                .with_priority(MUSIC_PRIORITY),
+        )?;
+        let (radio_send, radio_recv) = mpsc::channel(64);
+        let radio_fut = mix::run(radio_track, radio_recv, voice_frames);
+
         let (packet_sender, mut packet_recv) = mpsc::channel(16);
         let (new_song_send, mut new_song_recv) = broadcast::channel(1);
         let mut cover_song_recv = new_song_send.subscribe();
@@ -147,6 +160,9 @@ impl Publisher {
 
                 // songs keep playing on schedule while idle, the writer just drops them
                 writer.write(&taf::encode(packet.params())?, &packet.data, due_micros)?;
+                if radio_send.try_send((packet.clone(), due_micros)).is_err() {
+                    tracing::debug!("radio mix behind, dropping a music packet");
+                }
 
                 // resync after a stall instead of bursting
                 let now = Instant::now();
@@ -233,6 +249,9 @@ impl Publisher {
             }
             serve_res = stats_serve => {
                 tracing::warn!("stats track res: {serve_res:?}");
+            }
+            radio_res = radio_fut => {
+                tracing::warn!("radio task res: {radio_res:?}");
             }
             voice_res = voice_fut => {
                 tracing::warn!("voice task res: {voice_res:?}");

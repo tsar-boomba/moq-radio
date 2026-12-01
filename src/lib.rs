@@ -3,9 +3,11 @@ pub mod decoder;
 pub mod demuxer;
 pub mod latest;
 pub mod listeners;
+pub mod mix;
 #[cfg(feature = "subscriber")]
 pub mod output;
 pub mod publisher;
+pub mod resample;
 pub mod songs;
 #[cfg(feature = "subscriber")]
 pub mod subscriber;

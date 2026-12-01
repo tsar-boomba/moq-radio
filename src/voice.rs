@@ -21,7 +21,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{publisher::VoiceConfig, timeline, writer};
+use crate::{mix::VoiceFrame, publisher::VoiceConfig, timeline, writer};
 
 pub const TRACK: &str = "voice";
 
@@ -44,16 +44,20 @@ const HIGH_PASS_HZ: f32 = 80.0;
 const OPEN_DB: f32 = -40.0;
 const CLOSE_DB: f32 = -46.0;
 /// Keeps the gate open between words
-const HOLD: Duration = Duration::from_millis(300);
+const HOLD: Duration = Duration::from_millis(400);
 const ATTACK: Duration = Duration::from_millis(10);
 const RELEASE: Duration = Duration::from_millis(100);
+/// Frames held back so the gate can open before speech starts, 100ms
+const LOOKAHEAD_FRAMES: usize = 5;
 
-/// 20ms of gated voice, for the radio mix
-#[derive(Debug, Clone)]
-pub struct VoiceFrame {
-    pub timestamp_micros: u64,
-    pub samples: Arc<[f32]>,
-}
+/// Speaking level the auto gain aims for
+const TARGET_DB: f32 = -18.0;
+const MAX_GAIN_DB: f32 = 30.0;
+const START_GAIN_DB: f32 = 12.0;
+/// How fast the auto gain adjusts
+const GAIN_DB_PER_SEC: f32 = 10.0;
+/// Peaks above this get limited
+const CEILING: f32 = 0.9;
 
 pub struct Voice {
     pub frames: broadcast::Sender<VoiceFrame>,
@@ -89,9 +93,10 @@ async fn run(
     let mut packet = vec![0u8; 4000];
     let mut input = MicInput::new(mic)?;
     let mut gate = Gate::default();
+    let mut agc = AutoGain::default();
 
-    // the frame being held back one frame, for the gate's lookahead
-    let mut held: Option<(u64, Vec<f32>, bool)> = None;
+    // frames held back for the gate's lookahead
+    let mut held = VecDeque::<(u64, Vec<f32>, bool)>::new();
     // timestamps approximate capture time
     let latency = (TARGET_BUFFER.as_micros() as u64) + FRAME_MICROS;
     let mut next_micros = timeline::now_micros()?.saturating_sub(latency);
@@ -105,22 +110,23 @@ async fn run(
             tracing::warn!("voice fell behind, resyncing");
             next_micros = timeline::now_micros()?.saturating_sub(latency);
             next_tick = now;
-            held = None;
+            held.clear();
         }
         next_tick += Duration::from_micros(FRAME_MICROS);
 
-        let mut samples = input.next_frame()?;
+        let samples = input.next_frame()?;
         let open = gate.detect(&samples);
-        let timestamp = next_micros;
+        held.push_back((next_micros, samples, open));
         next_micros += FRAME_MICROS;
-
-        let Some((held_ts, mut held_samples, held_open)) =
-            held.replace((timestamp, std::mem::take(&mut samples), open))
-        else {
+        if held.len() <= LOOKAHEAD_FRAMES {
             continue;
-        };
-        // lookahead: open a frame early so the first syllable isn't cut
-        gate.apply(&mut held_samples, held_open || open);
+        }
+
+        let (held_ts, mut held_samples, held_open) = held.pop_front().unwrap();
+        // open early so the first syllable isn't cut
+        let open = held_open || held.iter().any(|(_, _, open)| *open);
+        agc.apply(&mut held_samples, held_open);
+        gate.apply(&mut held_samples, open);
         live.send_if_modified(|l| std::mem::replace(l, gate.is_live()) != gate.is_live());
 
         let len = encoder.encode_float(&held_samples, &mut packet)?;
@@ -129,6 +135,7 @@ async fn run(
             .send(VoiceFrame {
                 timestamp_micros: held_ts,
                 samples: held_samples.into(),
+                open,
             })
             .ok();
     }
@@ -294,6 +301,53 @@ impl MicInput {
     }
 }
 
+/// Evens out the voice level, only adapting while talking
+struct AutoGain {
+    gain_db: f32,
+    /// Linear gain the last frame ended on
+    last: f32,
+}
+
+impl Default for AutoGain {
+    fn default() -> Self {
+        Self {
+            gain_db: START_GAIN_DB,
+            last: db_to_gain(START_GAIN_DB),
+        }
+    }
+}
+
+impl AutoGain {
+    fn apply(&mut self, frame: &mut [f32], talking: bool) {
+        if talking {
+            let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
+            let want = (TARGET_DB - gain_to_db(rms)).clamp(0.0, MAX_GAIN_DB);
+            let max_step = GAIN_DB_PER_SEC * FRAME_MICROS as f32 / 1e6;
+            self.gain_db += (want - self.gain_db).clamp(-max_step, max_step);
+        }
+
+        // limit so peaks don't clip
+        let peak = frame.iter().fold(0f32, |m, s| m.max(s.abs()));
+        let limit = CEILING / peak.max(1e-9);
+        let gain = db_to_gain(self.gain_db).min(limit);
+
+        // ramp across the frame so gain changes don't click
+        let step = (gain - self.last) / frame.len() as f32;
+        for (i, s) in frame.iter_mut().enumerate() {
+            *s *= (self.last + step * (i + 1) as f32).min(limit);
+        }
+        self.last = gain;
+    }
+}
+
+fn db_to_gain(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+fn gain_to_db(gain: f32) -> f32 {
+    20.0 * gain.max(1e-9).log10()
+}
+
 /// Noise gate with a high pass in front of the detector
 struct Gate {
     /// High pass state
@@ -391,6 +445,26 @@ mod tests {
         // the high pass rings for a moment after the tone
         let closed = (0..3).any(|_| !gate.detect(&silence));
         assert!(closed, "closes after the hold");
+    }
+
+    #[test]
+    fn auto_gain_raises_quiet_voice_without_clipping() {
+        let mut agc = AutoGain::default();
+        let mut frame = tone(0.02);
+        for _ in 0..200 {
+            frame = tone(0.02);
+            agc.apply(&mut frame, true);
+        }
+        let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
+        assert!(
+            (gain_to_db(rms) - TARGET_DB).abs() < 1.0,
+            "reaches target, at {}",
+            gain_to_db(rms)
+        );
+
+        let mut loud = tone(0.5);
+        agc.apply(&mut loud, true);
+        assert!(loud.iter().all(|s| s.abs() <= CEILING + 1e-3), "limited");
     }
 
     #[test]

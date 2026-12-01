@@ -66,6 +66,7 @@
                 onchange={(e) => radio.selectTrack(e.currentTarget.value as AudioTrack)}
             >
                 <option value="music">Music</option>
+                <option value="radio">Radio</option>
                 <option value="voice" disabled={!station.current?.voice}>Voice</option>
             </select>
         </label>
