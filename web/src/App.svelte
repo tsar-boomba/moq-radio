@@ -94,6 +94,10 @@
                 <dd>{station.current.songs_played}</dd>
                 <dt>On air since</dt>
                 <dd>{new Date(station.current.started_at).toLocaleString()}</dd>
+                <dt>Voice</dt>
+                <dd>
+                    {station.current.voice ? (station.current.live ? 'on air' : 'quiet') : 'none'}
+                </dd>
             </dl>
         {:else}
             <p>No stats yet.</p>

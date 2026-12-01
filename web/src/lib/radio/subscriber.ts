@@ -40,6 +40,10 @@ export interface StationStats {
     songs_played: number;
     /** Unix ms */
     started_at: number;
+    /** Whether there's a voice track */
+    voice: boolean;
+    /** Whether the voice is on air right now */
+    live: boolean;
 }
 
 export type Status = 'connecting' | 'waiting' | 'playing' | 'stopped';

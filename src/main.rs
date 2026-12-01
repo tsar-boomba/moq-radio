@@ -14,6 +14,10 @@ enum Command {
         /// Folder of songs to play.
         #[arg(long, default_value = "/Users/ibomb/radio")]
         songs: PathBuf,
+        /// Publish a voice track from a mic, optionally naming the input device
+        #[cfg(feature = "voice")]
+        #[arg(long, num_args = 0..=1)]
+        mic: Option<Option<String>>,
     },
     #[cfg(feature = "subscriber")]
     Subscribe {},
@@ -30,11 +34,20 @@ async fn main() -> eyre::Result<()> {
     let session_fut = run_session(origin.clone(), matches!(command, Command::Publish { .. }));
     let media_fut = async {
         match command {
-            Command::Publish { songs } => {
+            Command::Publish {
+                songs,
+                #[cfg(feature = "voice")]
+                mic,
+            } => {
+                #[cfg(feature = "voice")]
+                let voice = mic.map(|device| moq_radio::publisher::VoiceConfig { device });
+                #[cfg(not(feature = "voice"))]
+                let voice = None;
                 run_publisher(
                     origin,
                     PublisherConfig {
                         songs: Arc::new(DirSongProvider::new(&songs).await?),
+                        voice,
                     },
                 )
                 .await

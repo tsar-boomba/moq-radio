@@ -1,7 +1,4 @@
-use std::{
-    sync::{Arc, LazyLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Duration};
 
 use moq_net::{
     Timescale, Timestamp,
@@ -24,6 +21,7 @@ use crate::{
     latest, listeners,
     songs::SongProvider,
     taf::{self, EncodedTaf},
+    timeline,
 };
 
 /// How far behind before we stop catching up
@@ -43,15 +41,28 @@ struct StationStats {
     songs_played: u64,
     /// Unix ms
     started_at: u64,
+    /// Whether there's a voice track
+    voice: bool,
+    /// Whether the voice is on air right now
+    live: bool,
 }
 
 pub struct Publisher {
     origin: moq_net::origin::Producer,
     songs: Arc<dyn SongProvider>,
+    voice: Option<VoiceConfig>,
 }
 
 pub struct PublisherConfig {
     pub songs: Arc<dyn SongProvider>,
+    /// Publish a voice track from a mic
+    pub voice: Option<VoiceConfig>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VoiceConfig {
+    /// Input device name, default device if `None`
+    pub device: Option<String>,
 }
 
 impl Publisher {
@@ -59,11 +70,16 @@ impl Publisher {
         Self {
             origin,
             songs: config.songs,
+            voice: config.voice,
         }
     }
 
     pub async fn run(self) -> eyre::Result<()> {
         tracing::info!("Starting publisher task");
+        if let Some(voice) = &self.voice {
+            // TODO: voice track
+            tracing::warn!("voice track not implemented yet, ignoring {voice:?}");
+        }
         let broadcast = self.origin.publish(RADIO_BROADCAST, Route::default())?;
         let music_track = broadcast.create_track(
             "music",
@@ -107,7 +123,7 @@ impl Publisher {
             // advanced by packet duration so sleep overshoot doesn't add up
             let mut next_due = Instant::now();
             // wall clock version of `next_due`, frames are stamped with it for jitter measuring
-            let mut due_micros = wall_micros()?;
+            let mut due_micros = timeline::now_micros()?;
             let mut last_demand = Instant::now();
             let mut last_metadata = Arc::new(Metadata::default());
             // songs keep playing on schedule while idle, we just don't write
@@ -147,7 +163,7 @@ impl Publisher {
                 let now = Instant::now();
                 if now.saturating_duration_since(next_due) > MAX_BEHIND {
                     next_due = now;
-                    due_micros = wall_micros()?;
+                    due_micros = timeline::now_micros()?;
                 }
                 next_due += Duration::from_micros(packet.duration_micros());
                 due_micros += packet.duration_micros();
@@ -176,7 +192,7 @@ impl Publisher {
 
         let stats_fut = async move {
             let mut stats = StationStats {
-                started_at: wall_micros()? / 1000,
+                started_at: timeline::now_micros()? / 1000,
                 ..Default::default()
             };
             loop {
@@ -238,17 +254,6 @@ impl Publisher {
 const MUSIC_PRIORITY: u8 = 192;
 const META_PRIORITY: u8 = 96;
 const STATS_PRIORITY: u8 = 64;
-
-/// Unix µs. `Timestamp::now()` is anchored at 2020 with a random offset so can't use that
-fn wall_micros() -> eyre::Result<u64> {
-    static ANCHOR: LazyLock<(std::time::Instant, SystemTime)> =
-        LazyLock::new(|| (std::time::Instant::now(), SystemTime::now()));
-    let (instant, system) = *ANCHOR;
-    Ok((system + instant.elapsed())
-        .duration_since(UNIX_EPOCH)?
-        .as_micros()
-        .try_into()?)
-}
 
 fn json_frames(value: &impl Serialize) -> eyre::Result<latest::Frames> {
     Ok(Arc::from([Bytes::from(serde_json::to_vec(value)?)]))
@@ -320,21 +325,19 @@ async fn demux_task(songs: Arc<dyn SongProvider>, packet_sender: mpsc::Sender<Pa
 }
 
 struct PacketWriter<'a> {
-    group_dur_micros: u64,
+    /// Timeline slot of the open group
+    group_slot: u64,
     track: &'a track::Producer,
     group: Option<group::Producer>,
     last_taf: EncodedTaf,
 }
 
 impl<'a> PacketWriter<'a> {
-    /// 250 ms
-    const TARGET_GROUP_DUR_MICROS: u64 = 250 * 1000;
-
     fn new(track: &'a track::Producer) -> Self {
         Self {
             track,
             group: None,
-            group_dur_micros: 0,
+            group_slot: 0,
             last_taf: EncodedTaf::default(),
         }
     }
@@ -345,7 +348,6 @@ impl<'a> PacketWriter<'a> {
             group.finish()?;
         }
 
-        self.group_dur_micros = 0;
         self.last_taf = EncodedTaf::default();
         self.group = None;
 
@@ -354,7 +356,8 @@ impl<'a> PacketWriter<'a> {
 
     async fn write_packet(&mut self, packet: &Packet, timestamp_micros: u64) -> eyre::Result<()> {
         let packet_taf = taf::encode(packet.params())?;
-        if self.last_taf != packet_taf {
+        let slot = timeline::group_slot(timestamp_micros);
+        if self.last_taf != packet_taf || self.group_slot != slot {
             // Need to start new group.
             self.reset()?;
         }
@@ -367,6 +370,7 @@ impl<'a> PacketWriter<'a> {
                 let group = self.track.append_group()?;
                 packet_taf.write_to(&mut frame);
                 self.last_taf = packet_taf;
+                self.group_slot = slot;
                 self.group = Some(group);
                 self.group.as_mut().unwrap()
             }
@@ -381,12 +385,6 @@ impl<'a> PacketWriter<'a> {
                 std::process::exit(1);
             }
         };
-
-        // Now check if we should finish the group
-        self.group_dur_micros += packet.duration_micros();
-        if self.group_dur_micros >= Self::TARGET_GROUP_DUR_MICROS {
-            self.reset()?;
-        }
 
         Ok(())
     }

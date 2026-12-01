@@ -4,9 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["publisher", "subscriber"]
+default = ["publisher", "subscriber", "voice"]
 publisher = []
 subscriber = ["cpal"]
+# Voice track from a mic on the publisher
+voice = ["cpal"]
 
 [dependencies]
 async-trait = "0.1.92"
