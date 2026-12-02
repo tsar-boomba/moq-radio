@@ -3,9 +3,21 @@
     import { reactive } from './lib/bridge.svelte';
     import { bindMediaSession, Radio, type AudioTrack } from './lib/radio';
 
+    const DEFAULT_RELAY = 'https://cdn.moq.dev/anon/moq-radio/test';
+    const DEFAULT_STATION = 'ibomb';
+
+    // query params, then what was used last
+    const params = new URLSearchParams(location.search);
+    const initialRelay = params.get('relay') ?? localStorage.getItem('relay') ?? DEFAULT_RELAY;
+    const initialRoot = params.get('station') ?? localStorage.getItem('station') ?? DEFAULT_STATION;
+    const sub = params.get('sub');
+    let relay = $state(initialRelay);
+    let root = $state(initialRoot);
+
     const radio = new Radio({
-        url: 'https://cdn.moq.dev/anon/moq-radio/test',
-        broadcast: 'ibomb',
+        url: initialRelay,
+        station: initialRoot,
+        play: sub ? `${initialRoot}/${sub}` : undefined,
     });
 
     const status = reactive(radio.status);
@@ -16,6 +28,9 @@
     const station = reactive(radio.station);
     const track = reactive(radio.track);
     const trackStats = reactive(radio.trackStats);
+    const info = reactive(radio.info);
+    const playing = reactive(radio.playing);
+    const rootStation = reactive(radio.rootStation);
 
     let volume = $state(1);
     $effect(() => {
@@ -35,6 +50,47 @@
     const artists = $derived(
         tags ? (tags.artists.length ? tags.artists : tags.album_artists).join(', ') : '',
     );
+
+    /** Top station then every substation, indented by depth */
+    const stations = $derived([
+        { path: root, label: info.current?.name ?? root },
+        ...(info.current?.substations ?? []).map((s) => ({
+            path: s.path,
+            label:
+                '\u00a0\u00a0'.repeat(s.path.split('/').length - root.split('/').length) + s.name,
+        })),
+    ]);
+    const stationName = $derived(
+        stations.find((s) => s.path === playing.current)?.label.trim() ?? playing.current,
+    );
+
+    /** Keeps the URL shareable */
+    function updateUrl() {
+        const url = new URL(location.href);
+        url.searchParams.set('relay', relay);
+        url.searchParams.set('station', root);
+        const play = playing.current;
+        if (play.startsWith(`${root}/`)) url.searchParams.set('sub', play.slice(root.length + 1));
+        else url.searchParams.delete('sub');
+        history.replaceState(null, '', url);
+    }
+
+    function selectStation(path: string) {
+        radio.selectStation(path);
+        updateUrl();
+    }
+
+    let relayInput = $state(initialRelay);
+    let stationInput = $state(initialRoot);
+    function connect(e: SubmitEvent) {
+        e.preventDefault();
+        relay = relayInput.trim();
+        root = stationInput.trim().replace(/^\/+|\/+$/g, '');
+        localStorage.setItem('relay', relay);
+        localStorage.setItem('station', root);
+        radio.connectTo(relay, root).catch((err) => console.error(err));
+        updateUrl();
+    }
 
     function toggle() {
         if (status.current === 'stopped') radio.start().catch((err) => console.error(err));
@@ -75,8 +131,34 @@
                 <option value="voice" disabled={!station.current?.voice}>Voice</option>
             </select>
         </label>
+        <label>
+            Station
+            <select value={playing.current} onchange={(e) => selectStation(e.currentTarget.value)}>
+                {#each stations as s (s.path)}
+                    <option value={s.path}>{s.label}</option>
+                {/each}
+                {#if !stations.some((s) => s.path === playing.current)}
+                    <option value={playing.current}>{playing.current}</option>
+                {/if}
+            </select>
+        </label>
         <span>{status.current}</span>
     </section>
+
+    <details>
+        <summary>Relay</summary>
+        <form class="relay" onsubmit={connect}>
+            <label>
+                URL
+                <input type="url" required bind:value={relayInput} />
+            </label>
+            <label>
+                Station
+                <input required bind:value={stationInput} placeholder={DEFAULT_STATION} />
+            </label>
+            <button type="submit">Connect</button>
+        </form>
+    </details>
 
     <section>
         <h2>Now playing</h2>
@@ -100,11 +182,19 @@
     </section>
 
     <section>
-        <h2>Station</h2>
+        <h2>Station: {stationName}</h2>
         {#if station.current}
             <dl>
                 <dt>Listening</dt>
                 <dd>{station.current.listeners}</dd>
+                {#if playing.current !== root}
+                    <dt>Listening to {stations[0].label}</dt>
+                    <dd>{rootStation.current?.listeners ?? '-'}</dd>
+                {/if}
+                {#if stations.length > 1}
+                    <dt>Listening across all stations</dt>
+                    <dd>{rootStation.current?.total_listeners ?? '-'}</dd>
+                {/if}
                 <dt>Peak listeners</dt>
                 <dd>{station.current.peak_listeners}</dd>
                 <dt>Songs played</dt>

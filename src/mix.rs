@@ -3,8 +3,9 @@
 
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
+use moq_net::bytes::Bytes;
 use symphonia::core::{packet::PacketRef, units};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::{
     decoder::Decoder,
@@ -46,6 +47,18 @@ pub struct VoiceFrame {
     pub samples: Arc<[f32]>,
     /// Whether the gate was open
     pub open: bool,
+    /// `samples` as opus, for the voice tracks
+    pub packet: Bytes,
+    /// Auto gain applied
+    pub gain_db: f32,
+}
+
+/// Voice shared by every station
+#[derive(Debug, Clone)]
+pub struct VoiceFeed {
+    pub frames: broadcast::Sender<VoiceFrame>,
+    /// Whether the gate is open
+    pub live: watch::Receiver<bool>,
 }
 
 pub async fn run(

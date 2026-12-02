@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use clap::Parser;
 #[cfg(feature = "subscriber")]
@@ -6,14 +6,34 @@ use moq_radio::subscriber::{Subscriber, SubscriberConfig};
 use moq_radio::{
     publisher::{Publisher, PublisherConfig},
     songs::DirSongProvider,
+    station,
 };
 
 #[derive(Debug, clap::Parser)]
+struct Cli {
+    /// Relay to connect to
+    #[arg(
+        long,
+        global = true,
+        default_value = "https://cdn.moq.dev/anon/moq-radio/test"
+    )]
+    relay: url::Url,
+    /// Broadcast path of the station
+    #[arg(long, global = true, default_value = "ibomb")]
+    station: String,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, clap::Subcommand)]
 enum Command {
     Publish {
         /// Folder of songs to play.
         #[arg(long, default_value = "/Users/ibomb/radio")]
         songs: PathBuf,
+        /// Also publish a substation for each folder under `songs`
+        #[arg(long)]
+        substations: bool,
         /// Publish a voice track from a mic, optionally naming the input device
         #[cfg(feature = "voice")]
         #[arg(long, num_args = 0..=1)]
@@ -32,14 +52,23 @@ async fn main() -> eyre::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter("moq_radio=debug,warn")
         .init();
-    let command = Command::parse();
+    let Cli {
+        relay,
+        station,
+        command,
+    } = Cli::parse();
     let origin = moq_tokio::origin::spawn();
 
-    let session_fut = run_session(origin.clone(), matches!(command, Command::Publish { .. }));
+    let session_fut = run_session(
+        origin.clone(),
+        relay,
+        matches!(command, Command::Publish { .. }),
+    );
     let media_fut = async {
         match command {
             Command::Publish {
                 songs,
+                substations,
                 #[cfg(feature = "voice")]
                 mic,
             } => {
@@ -47,10 +76,11 @@ async fn main() -> eyre::Result<()> {
                 let voice = mic.map(|device| moq_radio::publisher::VoiceConfig { device });
                 #[cfg(not(feature = "voice"))]
                 let voice = None;
+                let provider = DirSongProvider::new(&songs).await?;
                 run_publisher(
                     origin,
                     PublisherConfig {
-                        songs: Arc::new(DirSongProvider::new(&songs).await?),
+                        stations: station::from_dir(&station, provider, &songs, substations),
                         voice,
                     },
                 )
@@ -58,7 +88,7 @@ async fn main() -> eyre::Result<()> {
             }
             #[cfg(feature = "subscriber")]
             Command::Subscribe { track } => {
-                run_subscriber(origin.consume(), SubscriberConfig { track }).await
+                run_subscriber(origin.consume(), SubscriberConfig { station, track }).await
             }
         }
     };
@@ -76,13 +106,12 @@ async fn main() -> eyre::Result<()> {
 }
 
 // Connect to the server and publish our origin of broadcasts.
-async fn run_session(origin: moq_net::origin::Producer, publish: bool) -> eyre::Result<()> {
-    // Optional: Use moq_tokio to make a QUIC client.
+async fn run_session(
+    origin: moq_net::origin::Producer,
+    url: url::Url,
+    publish: bool,
+) -> eyre::Result<()> {
     let client = moq_tokio::connect::Config::default().init(Default::default())?;
-
-    // For local development, use: http://localhost:4443
-    // The "anon" path is usually configured to bypass authentication; be careful!
-    let url = url::Url::parse("https://cdn.moq.dev/anon/moq-radio/test").unwrap();
 
     // Establish a WebTransport/QUIC connection and MoQ handshake.
     // The connection automatically redials with backoff if it drops.

@@ -4,16 +4,17 @@ use eyre::{eyre};
 use moq_net::track::{Position, Subscription};
 use symphonia::core::packet::PacketRef;
 
-use crate::{
-    RADIO_BROADCAST, decoder::Decoder, demuxer::Metadata, listeners, output::CpalOut, taf,
-};
+use crate::{decoder::Decoder, demuxer::Metadata, listeners, output::CpalOut, taf};
 
 pub struct Subscriber {
     origin: moq_net::origin::Consumer,
+    station: String,
     track: String,
 }
 
 pub struct SubscriberConfig {
+    /// Broadcast path
+    pub station: String,
     /// Audio track to play: music, radio or voice
     pub track: String,
 }
@@ -22,6 +23,7 @@ impl Subscriber {
     pub fn new(origin: moq_net::origin::Consumer, config: SubscriberConfig) -> Self {
         Self {
             origin,
+            station: config.station,
             track: config.track,
         }
     }
@@ -31,7 +33,7 @@ impl Subscriber {
             mut music_sub,
             mut meta_sub,
             listeners_track,
-        } = subscribe_music(&self.origin, &self.track).await?;
+        } = subscribe_music(&self.origin, &self.station, &self.track).await?;
         let mut decoder = None::<Decoder>;
         let mut decoder_taf = Vec::<u8>::new();
         let mut output = CpalOut::new()?;
@@ -182,12 +184,13 @@ struct Subscriptions {
 /// Retries until the broadcast is there
 async fn subscribe_music(
     origin: &moq_net::origin::Consumer,
+    station: &str,
     track: &str,
 ) -> eyre::Result<Subscriptions> {
     let mut wait = RETRY_START;
     loop {
         let attempt = async {
-            let broadcast = origin.request_broadcast(RADIO_BROADCAST).await?;
+            let broadcast = origin.request_broadcast(station).await?;
             let music_track = broadcast.track(track)?;
             let meta_track = broadcast.track("metadata")?;
 

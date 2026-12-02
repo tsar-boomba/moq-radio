@@ -12,6 +12,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use eyre::{ContextCompat, eyre};
+use moq_net::bytes::Bytes;
 use rubato::{
     Adjustable, Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
     WindowFunction, audioadapter_buffers::direct::SequentialSliceOfSlices,
@@ -22,7 +23,7 @@ use tokio::{
 };
 
 use crate::{
-    mix::VoiceFrame,
+    mix::{VoiceFeed, VoiceFrame},
     publisher::VoiceConfig,
     stats::{StatsTrack, TrackStats},
     timeline, writer,
@@ -69,42 +70,59 @@ const GAIN_DB_PER_SEC: f32 = 10.0;
 /// Peaks above this get limited
 const CEILING: f32 = 0.9;
 
-pub struct Voice {
-    pub frames: broadcast::Sender<VoiceFrame>,
-    /// Whether the gate is open
-    pub live: watch::Receiver<bool>,
-}
-
-/// Starts capturing, the returned future encodes and writes the voice track
+/// Starts capturing, the returned future encodes it for every station
 pub fn start(
     config: &VoiceConfig,
-    track: moq_net::track::Producer,
-    stats: StatsTrack,
-    publish_delay: Duration,
-) -> eyre::Result<(Voice, impl Future<Output = eyre::Result<()>> + use<>)> {
+) -> eyre::Result<(VoiceFeed, impl Future<Output = eyre::Result<()>> + use<>)> {
     let mic = Mic::open(config.device.as_deref())?;
     let (frames, _) = broadcast::channel(16);
     let (live_send, live) = watch::channel(false);
-    let voice = Voice {
+    let voice = VoiceFeed {
         frames: frames.clone(),
         live,
     };
-    Ok((
-        voice,
-        run(mic, track, stats, publish_delay, frames, live_send),
-    ))
+    Ok((voice, run(mic, frames, live_send)))
+}
+
+/// Writes the encoded voice to a station's voice track
+pub async fn serve(
+    track: moq_net::track::Producer,
+    mut stats: StatsTrack,
+    mut frames: broadcast::Receiver<VoiceFrame>,
+    publish_delay: Duration,
+) -> eyre::Result<()> {
+    let taf = writer::opus_taf(1)?;
+    let mut writer = writer::FrameWriter::new(track, publish_delay);
+    loop {
+        let frame = match frames.recv().await {
+            Ok(frame) => frame,
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                tracing::debug!("voice track lagged {n} frames");
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => return Ok(()),
+        };
+        writer.write(&taf, &frame.packet, frame.timestamp_micros)?;
+        stats.update(|| TrackStats {
+            codec: "opus",
+            sample_rate: RATE,
+            channels: 1,
+            bitrate: writer.bitrate(),
+            target_bitrate: Some(BITRATE as u64),
+            frame_ms: writer.frame_ms(),
+            group_ms: timeline::GROUP_MICROS / 1000,
+            publish_delay_ms: publish_delay.as_millis() as u64,
+            gain_db: Some((frame.gain_db * 10.0).round() / 10.0),
+            ..Default::default()
+        })?;
+    }
 }
 
 async fn run(
     mic: Mic,
-    track: moq_net::track::Producer,
-    mut stats: StatsTrack,
-    publish_delay: Duration,
     frames: broadcast::Sender<VoiceFrame>,
     live: watch::Sender<bool>,
 ) -> eyre::Result<()> {
-    let taf = writer::opus_taf(1)?;
-    let mut writer = writer::FrameWriter::new(track, publish_delay);
     // not Voip, its speech coder mangles whistles and other tones
     let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Audio)?;
     encoder.set_bitrate(opus::Bitrate::Bits(BITRATE))?;
@@ -148,24 +166,13 @@ async fn run(
         live.send_if_modified(|l| std::mem::replace(l, gate.is_live()) != gate.is_live());
 
         let len = encoder.encode_float(&held_samples, &mut packet)?;
-        writer.write(&taf, &packet[..len], held_ts)?;
-        stats.update(|| TrackStats {
-            codec: "opus",
-            sample_rate: RATE,
-            channels: 1,
-            bitrate: writer.bitrate(),
-            target_bitrate: Some(BITRATE as u64),
-            frame_ms: writer.frame_ms(),
-            group_ms: timeline::GROUP_MICROS / 1000,
-            publish_delay_ms: publish_delay.as_millis() as u64,
-            gain_db: Some((agc.gain_db * 10.0).round() / 10.0),
-            ..Default::default()
-        })?;
         frames
             .send(VoiceFrame {
                 timestamp_micros: held_ts,
                 samples: held_samples.into(),
                 open,
+                packet: Bytes::copy_from_slice(&packet[..len]),
+                gain_db: agc.gain_db,
             })
             .ok();
     }

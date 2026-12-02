@@ -14,8 +14,29 @@ main {
 
 .controls {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 1rem;
+}
+
+.controls select {
+    max-width: 16rem;
+}
+
+.relay {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    margin-top: 0.5rem;
+}
+
+.relay label {
+    display: flex;
+    gap: 0.5rem;
+}
+
+.relay input {
+    flex: 1;
 }
 
 dl {

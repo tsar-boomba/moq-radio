@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque, num::NonZeroUsize, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Instant,
+    collections::{BTreeSet, VecDeque}, num::NonZeroUsize, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Instant,
 };
 
 use async_trait::async_trait;
@@ -10,7 +10,7 @@ use tokio::{sync::Semaphore, task::JoinSet};
 use crate::demuxer::{Demuxer, Metadata};
 
 #[async_trait]
-pub trait Song {
+pub trait Song: Send + Sync {
     fn id(&self) -> String;
     fn metadata(&self) -> Option<&Metadata>;
     async fn as_media_source(
@@ -19,15 +19,15 @@ pub trait Song {
 }
 
 #[async_trait]
-pub trait SongProvider: Send {
+pub trait SongProvider: Send + Sync {
     async fn next(&self) -> Option<Arc<dyn Song>>;
 }
 
 pub struct DirSongProvider {
     songs: Vec<DirSong>,
     /// Tracks last `len(songs) / 2` songs so that we never return the same songs
-    /// too often.
-    recent_songs: Mutex<LruCache<PathBuf, ()>>,
+    /// too often. `None` with one song
+    recent_songs: Mutex<Option<LruCache<PathBuf, ()>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,17 +114,50 @@ impl DirSongProvider {
 
         walk_res??;
         let songs = meta_res??;
-        let recent_songs = Mutex::new(LruCache::new(NonZeroUsize::new((songs.len() / 2).max(1)).unwrap()));
-
         tracing::debug!(
             "Took {}ms to read {} songs",
             (Instant::now() - start).as_millis(),
             songs.len()
         );
-        Ok(Self {
+        Ok(Self::from_songs(songs))
+    }
+
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self::from_songs(Vec::new())
+    }
+
+    fn from_songs(songs: Vec<DirSong>) -> Self {
+        let recent_songs = Mutex::new(NonZeroUsize::new(songs.len() / 2).map(LruCache::new));
+        Self {
             songs,
             recent_songs,
-        })
+        }
+    }
+
+    /// Just the songs under `dir`, `None` if there aren't any
+    pub fn subset(&self, dir: &Path) -> Option<Self> {
+        let songs: Vec<_> = self
+            .songs
+            .iter()
+            .filter(|song| song.path.starts_with(dir))
+            .cloned()
+            .collect();
+        (!songs.is_empty()).then(|| Self::from_songs(songs))
+    }
+
+    /// Folders below `root` with songs somewhere under them, parents first
+    pub fn dirs(&self, root: &Path) -> BTreeSet<PathBuf> {
+        let mut dirs = BTreeSet::new();
+        for song in &self.songs {
+            for dir in song.path.ancestors().skip(1) {
+                if dir == root || !dir.starts_with(root) {
+                    break;
+                }
+                dirs.insert(dir.to_path_buf());
+            }
+        }
+        dirs
     }
 
     async fn demux_file(file: tokio::fs::File) -> eyre::Result<Metadata> {
@@ -161,12 +194,12 @@ impl SongProvider for DirSongProvider {
             let song = &self.songs[i];
             tracing::debug!("[DirSongProvider] returning {}", song.path.display());
 
-            let mut recent_songs = self.recent_songs.lock().unwrap();
-            if recent_songs.contains(&song.path) {
-                continue;
+            if let Some(recent_songs) = self.recent_songs.lock().unwrap().as_mut() {
+                if recent_songs.contains(&song.path) {
+                    continue;
+                }
+                recent_songs.put(song.path.clone(), ());
             }
-
-            recent_songs.put(song.path.clone(), ());
             return Some(Arc::new(song.clone()));
         }
     }

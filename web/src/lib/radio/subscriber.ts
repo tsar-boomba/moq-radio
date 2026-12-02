@@ -3,6 +3,7 @@
 // - "metadata": one JSON frame per song
 // - "cover.<size>": cover art (see cover.ts)
 // - "stats": station stats
+// - "info": station name and every substation under it
 // - "listeners": heartbeats (see listeners.ts)
 
 import { Connection, Origin, Path, Signals, Time, type Broadcast, type Track } from '@moq/net';
@@ -37,6 +38,8 @@ export interface Metadata {
 export interface StationStats {
     listeners: number;
     peak_listeners: number;
+    /** This station's listeners plus every substation's */
+    total_listeners: number;
     songs_played: number;
     /** Unix ms */
     started_at: number;
@@ -44,6 +47,19 @@ export interface StationStats {
     voice: boolean;
     /** Whether the voice is on air right now */
     live: boolean;
+}
+
+/** Mirrors `StationInfo` in src/station.rs */
+export interface StationInfo {
+    name: string;
+    /** Every station below this one, parents first */
+    substations: Substation[];
+}
+
+export interface Substation {
+    /** Broadcast path */
+    path: string;
+    name: string;
 }
 
 /** Mirrors `TrackStats` in src/stats.rs, from the `<track>.stats` track */
@@ -70,8 +86,12 @@ export type AudioTrack = 'music' | 'radio' | 'voice';
 export type Status = 'connecting' | 'waiting' | 'playing' | 'stopped';
 
 export interface RadioProps {
+    /** Relay */
     url: string;
-    broadcast: string;
+    /** Broadcast path of the top station, its info lists the substations */
+    station: string;
+    /** Station to play, defaults to `station` */
+    play?: string;
     /** Defaults to 700 */
     coverSize?: CoverSize;
     /** Defaults to music */
@@ -131,7 +151,7 @@ const STATS_INTERVAL_MS = 250;
 
 /** UI-agnostic player, state is exposed as signals (see bridge.svelte.ts) */
 export class Radio {
-    readonly #props: RadioProps;
+    #props: RadioProps;
 
     readonly #statusSig = new Signals.Signal<Status>('stopped');
     readonly #metadataSig = new Signals.Signal<Metadata | undefined>(undefined);
@@ -142,6 +162,9 @@ export class Radio {
     readonly #stationSig = new Signals.Signal<StationStats | undefined>(undefined);
     readonly #trackSig: Signals.Signal<AudioTrack>;
     readonly #trackStatsSig = new Signals.Signal<TrackStats | undefined>(undefined);
+    readonly #infoSig = new Signals.Signal<StationInfo | undefined>(undefined);
+    readonly #rootStationSig = new Signals.Signal<StationStats | undefined>(undefined);
+    readonly #playingSig: Signals.Signal<string>;
 
     readonly status: Signals.Getter<Status> = this.#statusSig;
     readonly metadata: Signals.Getter<Metadata | undefined> = this.#metadataSig;
@@ -151,6 +174,12 @@ export class Radio {
     readonly track: Signals.Getter<AudioTrack>;
     /** Of the audio track playing */
     readonly trackStats: Signals.Getter<TrackStats | undefined> = this.#trackStatsSig;
+    /** Of the top station, kept after stopping */
+    readonly info: Signals.Getter<StationInfo | undefined> = this.#infoSig;
+    /** Of the top station, even while a substation plays */
+    readonly rootStation: Signals.Getter<StationStats | undefined> = this.#rootStationSig;
+    /** Path of the station picked */
+    readonly playing: Signals.Getter<string>;
     /** Only set once the cover matches the current song */
     readonly cover: Signals.Getter<Cover | undefined> = new Signals.Derived(
         [this.#metadataSig, this.#latestCoverSig],
@@ -166,8 +195,13 @@ export class Radio {
     /** Bumped on reset so stale audio gets dropped */
     #epoch = 0;
     #connection?: Connection;
+    #origin?: Origin.Producer;
     #request?: Origin.Requesting;
     #unwatch?: () => void;
+    /** Follows the top station's info */
+    #rootRequest?: Origin.Requesting;
+    #unwatchRoot?: () => void;
+    #rootSession?: AbortController;
     #unwatchConnection?: () => void;
     #session?: AbortController;
     /** The audio track playing, separate so it can be switched without the rest */
@@ -182,6 +216,25 @@ export class Radio {
         this.#props = props;
         this.#trackSig = new Signals.Signal<AudioTrack>(props.track ?? 'music');
         this.track = this.#trackSig;
+        this.#playingSig = new Signals.Signal(props.play ?? props.station);
+        this.playing = this.#playingSig;
+    }
+
+    /** Hard switch, substations don't line up with each other */
+    selectStation(path: string) {
+        if (path === this.#playingSig.peek()) return;
+        this.#playingSig.set(path);
+        if (this.#origin) this.#listen(this.#origin, path);
+    }
+
+    /** Must be called from a user gesture if playing */
+    async connectTo(url: string, station: string) {
+        const playing = !!this.#ctx;
+        this.stop();
+        this.#props = { ...this.#props, url, station, play: undefined };
+        this.#playingSig.set(station);
+        this.#infoSig.set(undefined);
+        if (playing) await this.start();
     }
 
     /** Crossfades to `track` if playing */
@@ -225,10 +278,48 @@ export class Radio {
             else if (!this.#request?.active.peek()) this.#status('waiting');
         });
 
-        // follows publisher restarts
-        this.#request = origin.request(Path.from(this.#props.broadcast));
+        this.#origin = origin;
+        this.#rootRequest = origin.request(Path.from(this.#props.station));
+        this.#unwatchRoot = this.#rootRequest.active.subscribe((b) => this.#followRoot(b));
+        this.#followRoot(this.#rootRequest.active.peek());
+        this.#listen(origin, this.#playingSig.peek());
+    }
+
+    /** Plays the station at `path`, following publisher restarts */
+    #listen(origin: Origin.Producer, path: string) {
+        this.#unwatch?.();
+        this.#request?.close();
+        this.#metadataSig.set(undefined);
+        this.#stationSig.set(undefined);
+        this.#setLatestCover(undefined);
+        this.#request = origin.request(Path.from(path));
         this.#unwatch = this.#request.active.subscribe((b) => this.#follow(b));
         this.#follow(this.#request.active.peek());
+    }
+
+    #rootBroadcast?: Broadcast.Consumer;
+    #followRoot(broadcast: Broadcast.Consumer | undefined) {
+        if (broadcast === this.#rootBroadcast) return;
+        this.#rootBroadcast = broadcast;
+        this.#rootSession?.abort();
+        this.#rootSession = undefined;
+        if (!broadcast) return;
+        const session = new AbortController();
+        this.#rootSession = session;
+        void followLatest(
+            broadcast.track('info'),
+            { priority: STATION_PRIORITY, signal: session.signal },
+            ([json]) =>
+                this.#infoSig.set(JSON.parse(new TextDecoder().decode(json)) as StationInfo),
+        );
+        void followLatest(
+            broadcast.track('stats'),
+            { priority: STATION_PRIORITY, signal: session.signal },
+            ([json]) =>
+                this.#rootStationSig.set(
+                    JSON.parse(new TextDecoder().decode(json)) as StationStats,
+                ),
+        );
     }
 
     stop() {
@@ -242,6 +333,10 @@ export class Radio {
         this.#unwatch?.();
         this.#unwatchConnection?.();
         this.#request?.close();
+        this.#rootSession?.abort();
+        this.#unwatchRoot?.();
+        this.#rootRequest?.close();
+        this.#rootBroadcast = undefined;
         this.#connection?.close();
         this.#decoder?.close();
         this.#output?.close();
@@ -251,6 +346,10 @@ export class Radio {
             this.#unwatch =
             this.#unwatchConnection =
             this.#request =
+            this.#rootSession =
+            this.#unwatchRoot =
+            this.#rootRequest =
+            this.#origin =
             this.#connection =
             this.#decoder =
             this.#output =
@@ -260,6 +359,7 @@ export class Radio {
         this.#metadataSig.set(undefined);
         this.#codecSig.set(undefined);
         this.#stationSig.set(undefined);
+        this.#rootStationSig.set(undefined);
         this.#setLatestCover(undefined);
         this.#jitter.reset();
         this.#statsSig.set(emptyStats());
