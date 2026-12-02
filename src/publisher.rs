@@ -24,6 +24,9 @@ use crate::{
 /// How far behind before we stop catching up
 const MAX_BEHIND: Duration = Duration::from_millis(500);
 
+/// How long to wait when a station has no songs
+const EMPTY_RETRY: Duration = Duration::from_secs(10);
+
 /// Min time between stats updates
 const STATS_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -429,9 +432,11 @@ async fn recv_latest(recv: &mut broadcast::Receiver<Arc<Metadata>>) -> Option<Ar
 /// Channel provides all backpressure based on its capacity, this task doesn't care, it just
 /// keeps demuxin. Will probably add some kinda control later to like skip songs maybe.
 async fn demux_task(songs: Arc<dyn SongProvider>, packet_sender: mpsc::Sender<Packet>) {
-    'outer: loop {
+    loop {
         let Some(song) = songs.next().await else {
-            unimplemented!("next impl returned none");
+            // Nothing to play yet, songs can show up later
+            tokio::time::sleep(EMPTY_RETRY).await;
+            continue;
         };
         let mut song_id = song.id();
         if let Some(filename) = song_id.split("/").last() {
@@ -439,42 +444,56 @@ async fn demux_task(songs: Arc<dyn SongProvider>, packet_sender: mpsc::Sender<Pa
         }
 
         tracing::debug!("Publisher will play {song_id}");
+        // Instrumented, an entered span would leak into other tasks across awaits
         let span = debug_span!("demux", song = song_id);
-        let _span = span.enter();
-
-        let media_source = match song.as_media_source().await {
-            Ok(media_source) => media_source,
-            Err(err) => {
-                tracing::warn!("Failed to create media source for song {song_id}: {err:?}");
-                continue;
-            }
-        };
-
-        let mut demuxer = match Demuxer::from_media_source(media_source).await {
-            Ok(demuxer) => demuxer,
-            Err(err) => {
-                tracing::warn!("Failed to demux song {song_id}: {err:?}");
-                continue;
-            }
-        };
-
-        loop {
-            let maybe_packet = match demuxer.next_packet().await {
-                Ok(packet) => packet,
-                Err(err) => {
-                    tracing::warn!("demux error: {err:?}");
-                    continue 'outer;
-                }
-            };
-            let Some(packet) = maybe_packet else {
-                tracing::warn!("finished playing");
-                break;
-            };
-
-            let Ok(_) = packet_sender.send(packet).await else {
-                // Channel is closed, so just return
-                return;
-            };
+        let keep_going = play_song(song, &song_id, &packet_sender)
+            .instrument(span)
+            .await;
+        if !keep_going {
+            return;
         }
     }
+}
+
+/// Demuxes one song into the channel, false once the channel is closed
+async fn play_song(
+    song: Arc<dyn crate::songs::Song>,
+    song_id: &str,
+    packet_sender: &mpsc::Sender<Packet>,
+) -> bool {
+    let media_source = match song.as_media_source().await {
+        Ok(media_source) => media_source,
+        Err(err) => {
+            tracing::warn!("Failed to create media source for song {song_id}: {err:?}");
+            return true;
+        }
+    };
+
+    let mut demuxer = match Demuxer::from_media_source(media_source).await {
+        Ok(demuxer) => demuxer,
+        Err(err) => {
+            tracing::warn!("Failed to demux song {song_id}: {err:?}");
+            return true;
+        }
+    };
+
+    loop {
+        let maybe_packet = match demuxer.next_packet().await {
+            Ok(packet) => packet,
+            Err(err) => {
+                tracing::warn!("demux error: {err:?}");
+                return true;
+            }
+        };
+        let Some(packet) = maybe_packet else {
+            tracing::warn!("finished playing");
+            break;
+        };
+
+        let Ok(_) = packet_sender.send(packet).await else {
+            // Channel is closed
+            return false;
+        };
+    }
+    true
 }

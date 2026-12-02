@@ -108,8 +108,8 @@ pub fn info(stations: &[StationConfig], i: usize) -> StationInfo {
     }
 }
 
-/// Folder name as a path segment, `None` if nothing's left
-fn slug(name: &str) -> Option<String> {
+/// Name as a path segment, `None` if nothing's left
+pub fn slug(name: &str) -> Option<String> {
     let mut out = String::new();
     for c in name.chars().flat_map(char::to_lowercase) {
         if c.is_alphanumeric() {
