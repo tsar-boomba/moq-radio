@@ -8,11 +8,11 @@ use symphonia::core::{
         well_known::{CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_OPUS},
     },
     common::Limit,
-    formats::{FormatOptions, FormatReader, TrackType, probe::Hint},
+    formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
     io::{FromTokio, MediaSource, MediaSourceStream, MediaSourceStreamOptions},
     meta::{MetadataOptions, RawValue, StandardTag, StandardVisualKey, Tag, Visual},
     packet::Packet as SymphoniaPacket,
-    units::TimeBase,
+    units::{Time, TimeBase},
 };
 
 use crate::{
@@ -140,6 +140,31 @@ impl Demuxer {
         cover_from_visual(visual)
     }
 
+    /// Jumps to about `micros`. Returns where playback should resume, packets
+    /// ending before it are lead-in to drop. Reset the decoder after
+    pub async fn seek(&mut self, micros: u64) -> eyre::Result<u64> {
+        let track = self
+            .format_reader
+            .default_track(TrackType::Audio)
+            .context("unreadable")?;
+        let (id, time_base) = (track.id, track.time_base.context("missing time base")?);
+        let time = Time::try_from_secs_f64(micros as f64 / 1_000_000.0).context("bad seek time")?;
+        let seeked = self
+            .format_reader
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time,
+                    track_id: Some(id),
+                },
+            )
+            .await?;
+        Ok(duration_micros(
+            &time_base,
+            u64::try_from(seeked.required_ts.get()).unwrap_or(0),
+        ))
+    }
+
     pub async fn next_packet(&mut self) -> eyre::Result<Option<Packet>> {
         let track = self
             .format_reader
@@ -184,6 +209,14 @@ fn cover_from_visual(visual: &Visual) -> Option<Cover> {
 }
 
 impl Metadata {
+    pub fn tags(&self) -> &SongTags {
+        &self.tags
+    }
+
+    pub fn total_micros(&self) -> u64 {
+        self.duration_micros
+    }
+
     pub fn cover(&self) -> Option<&Arc<Cover>> {
         self.cover.as_ref()
     }
@@ -209,6 +242,14 @@ impl Packet {
 
     pub fn duration_micros(&self) -> u64 {
         self.duration_micros
+    }
+
+    /// When it plays, from the start of the song
+    pub fn start_micros(&self) -> u64 {
+        duration_micros(
+            &self.metadata.time_base,
+            u64::try_from(self.packet.pts.get()).unwrap_or(0),
+        )
     }
 }
 

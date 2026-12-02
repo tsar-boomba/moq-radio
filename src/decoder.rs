@@ -80,6 +80,15 @@ impl Decoder {
         })
     }
 
+    /// Forgets decoder state, e.g. after a seek
+    pub fn reset(&mut self) -> eyre::Result<()> {
+        match &mut self.inner {
+            DecoderInner::Symphonia(audio_decoder) => audio_decoder.reset(),
+            DecoderInner::Opus(opus_decoder) => opus_decoder.reset_state()?,
+        }
+        Ok(())
+    }
+
     /// Outputs f32 planar audio
     pub fn decode_ref<'a>(&mut self, packet: PacketRef<'a>) -> eyre::Result<AudioBuffer<f32>> {
         match &mut self.inner {
