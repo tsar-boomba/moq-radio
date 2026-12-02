@@ -279,6 +279,10 @@ async fn run_station(
             // resync after a stall instead of bursting
             let now = Instant::now();
             if now.saturating_duration_since(next_due) > MAX_BEHIND {
+                tracing::warn!(
+                    "music {}ms behind, skipping ahead",
+                    now.duration_since(next_due).as_millis()
+                );
                 next_due = now;
                 due_micros = timeline::now_micros()?;
             }
