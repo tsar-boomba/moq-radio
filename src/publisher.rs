@@ -51,6 +51,7 @@ pub struct Publisher {
     stations: Vec<StationConfig>,
     #[cfg_attr(not(feature = "voice"), allow(dead_code))]
     voice: Option<VoiceConfig>,
+    mix: bool,
 }
 
 pub struct PublisherConfig {
@@ -58,6 +59,9 @@ pub struct PublisherConfig {
     pub stations: Vec<StationConfig>,
     /// Publish a voice track from a mic, on every station
     pub voice: Option<VoiceConfig>,
+    /// Publish the "radio" track, the music mixed with the voice as opus.
+    /// Decodes and encodes every song, so leave it off when "music" is enough
+    pub mix: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -72,6 +76,7 @@ impl Publisher {
             origin,
             stations: config.stations,
             voice: config.voice,
+            mix: config.mix,
         }
     }
 
@@ -120,6 +125,7 @@ impl Publisher {
                     counts,
                     voice.clone(),
                     delays,
+                    self.mix,
                 )
                 .instrument(span),
             );
@@ -151,6 +157,7 @@ async fn run_station(
     counts: ListenerCounts,
     voice: Option<VoiceFeed>,
     delays: timeline::Delays,
+    mix: bool,
 ) -> eyre::Result<()> {
     let broadcast = origin.publish(config.path.as_str(), Route::default())?;
     #[cfg(feature = "voice")]
@@ -212,20 +219,26 @@ async fn run_station(
             .with_priority(COVER_PRIORITY),
     )?;
 
-    let radio_track = broadcast.create_track(
-        mix::TRACK,
-        track::Info::default()
-            .with_timescale(Timescale::MICRO)
-            .with_priority(MUSIC_PRIORITY),
-    )?;
-    let (radio_send, radio_recv) = mpsc::channel(64);
-    let radio_fut = mix::run(
-        radio_track,
-        StatsTrack::create(&broadcast, mix::TRACK)?,
-        radio_recv,
-        voice_frames,
-        delays,
-    );
+    let (radio_send, radio_fut) = if mix {
+        let radio_track = broadcast.create_track(
+            mix::TRACK,
+            track::Info::default()
+                .with_timescale(Timescale::MICRO)
+                .with_priority(MUSIC_PRIORITY),
+        )?;
+        let (radio_send, radio_recv) = mpsc::channel(64);
+        let radio_fut = mix::run(
+            radio_track,
+            StatsTrack::create(&broadcast, mix::TRACK)?,
+            radio_recv,
+            voice_frames,
+            delays,
+        );
+        (Some(radio_send), Some(radio_fut))
+    } else {
+        (None, None)
+    };
+    let radio_fut = futures_or_pending(radio_fut);
     let mut music_stats = StatsTrack::create(&broadcast, "music")?;
 
     let (packet_sender, mut packet_recv) = mpsc::channel(16);
@@ -272,7 +285,9 @@ async fn run_station(
                     ..Default::default()
                 }
             })?;
-            if radio_send.try_send((packet.clone(), due_micros)).is_err() {
+            if let Some(radio_send) = &radio_send
+                && radio_send.try_send((packet.clone(), due_micros)).is_err()
+            {
                 tracing::debug!("radio mix behind, dropping a music packet");
             }
 
@@ -407,7 +422,6 @@ async fn live_changed(live: &mut Option<watch::Receiver<bool>>) -> Option<bool> 
 }
 
 /// Runs `fut`, or never finishes without one
-#[cfg(feature = "voice")]
 async fn futures_or_pending(
     fut: Option<impl Future<Output = eyre::Result<()>>>,
 ) -> eyre::Result<()> {

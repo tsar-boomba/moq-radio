@@ -82,6 +82,7 @@ async fn main() -> eyre::Result<()> {
                     PublisherConfig {
                         stations: station::from_dir(&station, provider, &songs, substations),
                         voice,
+                        mix: true,
                     },
                 )
                 .await
