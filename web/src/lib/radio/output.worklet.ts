@@ -47,10 +47,10 @@ export type FromWorklet =
     | { type: 'switched'; source: number };
 
 /** Also the target buffer level */
-const PREBUFFER_S = 0.4;
+const PREBUFFER_S = 1.0;
 
 /** Chunks past this get dropped */
-const MAX_BUFFER_S = 1.0;
+const MAX_BUFFER_S = 2.0;
 
 /** New source needs this much past the playhead before switching to it */
 const SWITCH_MIN_S = 0.3;
